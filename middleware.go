@@ -29,6 +29,12 @@ const (
 // It is a variable so tests can shorten it.
 var pollInterval = time.Second
 
+// initialWakeWait is how long the first request waits for the controller before
+// streaming the loading page. The page must reach the browser immediately even
+// when the controller is slow to answer; the first wake call keeps running in
+// the background and its result is folded into the page when it arrives.
+var initialWakeWait = 300 * time.Millisecond
+
 // Config is the plugin configuration.
 type Config struct {
 	// Timeout is the maximum seconds to wait for the controller to wake a container.
@@ -88,8 +94,11 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 
 // groupMember is a single container in a wake group.
 type groupMember struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Phase   string `json:"phase,omitempty"`
+	Message string `json:"message,omitempty"`
+	Health  string `json:"health,omitempty"`
 }
 
 // wakeRequest is the payload sent to the controller's /wake endpoint.
@@ -100,6 +109,8 @@ type wakeRequest struct {
 // wakeResponse is the JSON shape of a /wake response from the controller.
 type wakeResponse struct {
 	Elapsed   int           `json:"elapsed"`
+	Phase     string        `json:"phase"`
+	Message   string        `json:"message"`
 	Group     []groupMember `json:"group"`
 	Container string        `json:"container"`
 	GroupName string        `json:"group_name"`
@@ -109,9 +120,17 @@ type wakeResponse struct {
 type wakeResult struct {
 	ready     bool
 	elapsed   int
+	phase     string
+	message   string
 	group     []groupMember
 	container string
 	groupName string
+}
+
+// wakeOutcome is the result of one background /wake call.
+type wakeOutcome struct {
+	result wakeResult
+	err    error
 }
 
 // controllerError is a non-200/202 response from the controller.
@@ -127,27 +146,78 @@ func (e *controllerError) Error() string {
 func (a *AutoStart) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	host := requestHost(req)
 
-	result, err := a.callWake(req.Context(), host)
-	if result.ready {
-		rw.Header().Set("X-Wake-Status", "ready")
-		a.next.ServeHTTP(rw, req)
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+
+	// Start the first wake call immediately, but do not hold the browser's
+	// response hostage to a slow controller. If it does not answer within
+	// initialWakeWait, stream the loading page and collect the result in the
+	// background.
+	pending := make(chan wakeOutcome, 1)
+	go func() {
+		result, err := a.callWake(ctx, host)
+		pending <- wakeOutcome{result: result, err: err}
+	}()
+
+	var result wakeResult
+	var err error
+	haveResult := false
+	timer := time.NewTimer(initialWakeWait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
 		return
+	case out := <-pending:
+		result, err = out.result, out.err
+		haveResult = true
+		pending = nil
+	case <-timer.C:
+		// Keep the in-flight wake call; the loading page picks it up.
 	}
 
-	// A 4xx means the controller will never be able to wake this host (e.g. the
-	// route points at a container that isn't managed). Retrying forever would
-	// leave the browser spinning, so fail fast.
-	var ctrlErr *controllerError
-	if errors.As(err, &ctrlErr) && ctrlErr.status >= 400 && ctrlErr.status < 500 {
-		log.Printf("autostart: cannot wake %q: %v", host, ctrlErr)
-		http.Error(rw, "autostart: "+ctrlErr.message, http.StatusBadGateway)
-		return
+	if haveResult {
+		if result.ready {
+			rw.Header().Set("X-Wake-Status", "ready")
+			a.next.ServeHTTP(rw, req)
+			return
+		}
+
+		// A 4xx means the controller will never be able to wake this host (e.g. the
+		// route points at a container that isn't managed). Retrying forever would
+		// leave the browser spinning, so fail fast.
+		var ctrlErr *controllerError
+		if errors.As(err, &ctrlErr) && ctrlErr.status >= 400 && ctrlErr.status < 500 {
+			log.Printf("autostart: cannot wake %q: %v", host, ctrlErr)
+			http.Error(rw, "autostart: "+ctrlErr.message, http.StatusBadGateway)
+			return
+		}
 	}
 
-	a.serveLoadingPage(rw, req, host, result)
+	a.serveLoadingPage(rw, ctx, host, result, pending)
 }
 
-func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, req *http.Request, host string, result wakeResult) {
+func pageHeading(host string, result wakeResult) (pageTitle, title, subtitle string) {
+	isGroup := len(result.group) > 1
+	title = host
+	switch {
+	case isGroup && result.groupName != "":
+		title = result.groupName
+	case result.container != "":
+		title = result.container
+	}
+
+	if isGroup {
+		pageTitle = "Starting group: " + title
+		subtitle = "Group start \u00b7 \u2192 " + host
+	} else {
+		pageTitle = "Starting " + title
+		subtitle = "\u2192 " + host
+	}
+	return pageTitle, title, subtitle
+}
+
+func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, ctx context.Context, host string, result wakeResult, pending <-chan wakeOutcome) {
 	// Stream the loading page over the open HTTP connection. The page is sent
 	// immediately so the user sees the spinner at once; poll() pushes <script>
 	// chunks into the live document and only reloads once the container is ready.
@@ -156,23 +226,7 @@ func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, req *http.Request, 
 	rw.WriteHeader(http.StatusServiceUnavailable)
 	flusher, _ := rw.(http.Flusher)
 
-	isGroup := len(result.group) > 1
-	title := host
-	switch {
-	case isGroup && result.groupName != "":
-		title = result.groupName
-	case result.container != "":
-		title = result.container
-	}
-
-	var pageTitle, subtitle string
-	if isGroup {
-		pageTitle = "Starting group: " + title
-		subtitle = "Group start \u00b7 \u2192 " + host
-	} else {
-		pageTitle = "Starting " + title
-		subtitle = "\u2192 " + host
-	}
+	pageTitle, title, subtitle := pageHeading(host, result)
 
 	// req.Host is attacker-controlled, so every interpolation into HTML is escaped.
 	page := strings.NewReplacer(
@@ -187,15 +241,76 @@ func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, req *http.Request, 
 	baseElapsed := result.elapsed
 	startedAt := time.Now()
 	deadline := startedAt.Add(a.timeout)
+	headingKnown := result.container != "" || result.groupName != "" || len(result.group) > 0
 
+	currentElapsed := func() int {
+		elapsed := baseElapsed + int(time.Since(startedAt).Seconds())
+		if result.elapsed > elapsed {
+			elapsed = result.elapsed
+		}
+		return elapsed
+	}
+
+	// apply folds a fresh controller result into the live page. It returns false
+	// when writing to the browser failed.
+	apply := func(next wakeResult, ready bool) bool {
+		result = next
+		elapsed := currentElapsed()
+
+		if !headingKnown && (result.container != "" || result.groupName != "" || len(result.group) > 0) {
+			pt, h, st := pageHeading(host, result)
+			if !push(rw, flusher, fmt.Sprintf("t(%s,%s,%s)", jsString(pt), jsString(h), jsString(st))) {
+				return false
+			}
+			headingKnown = true
+		}
+
+		if ready {
+			if len(result.group) > 1 {
+				// Push the final group state so the page flashes all-green before reload.
+				return push(rw, flusher, fmt.Sprintf("u('Ready\\u2026',%d,%s)", elapsed, groupToJS(result.group)))
+			}
+			return true
+		}
+		return push(rw, flusher, statusScript(result, elapsed))
+	}
+
+	if result.message != "" || len(result.group) > 0 {
+		// Show the controller's first progress detail without waiting a full poll.
+		if !push(rw, flusher, statusScript(result, currentElapsed())) {
+			return
+		}
+	}
+
+	inFlight := pending
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-req.Context().Done():
+		case <-ctx.Done():
 			// Browser navigated away — stop streaming.
 			return
+
+		case out := <-inFlight:
+			inFlight = nil
+			if out.err != nil {
+				var ctrlErr *controllerError
+				if errors.As(out.err, &ctrlErr) && ctrlErr.status >= 400 && ctrlErr.status < 500 {
+					log.Printf("autostart: cannot wake %q: %v", host, ctrlErr)
+				}
+				continue
+			}
+			if out.result.ready {
+				if !apply(out.result, true) {
+					return
+				}
+				push(rw, flusher, "setTimeout(function(){window.location.reload()},500)")
+				return
+			}
+			if !apply(out.result, false) {
+				return
+			}
 
 		case <-ticker.C:
 			if time.Now().After(deadline) {
@@ -204,30 +319,40 @@ func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, req *http.Request, 
 				return
 			}
 
-			next, err := a.callWake(req.Context(), host)
-			if err == nil {
-				result = next
+			if inFlight == nil {
+				ch := make(chan wakeOutcome, 1)
+				inFlight = ch
+				go func() {
+					res, err := a.callWake(ctx, host)
+					ch <- wakeOutcome{result: res, err: err}
+				}()
 			}
 
-			elapsed := baseElapsed + int(time.Since(startedAt).Seconds())
-			if result.elapsed > elapsed {
-				elapsed = result.elapsed
-			}
-
-			if result.ready {
-				// Push the final group state so the page flashes all-green before reload.
-				if len(result.group) > 1 {
-					push(rw, flusher, fmt.Sprintf("u('Ready\\u2026',%d,%s)", elapsed, groupToJS(result.group)))
-				}
-				push(rw, flusher, "setTimeout(function(){window.location.reload()},500)")
-				return
-			}
-
-			if !push(rw, flusher, fmt.Sprintf("u('%s',%d,%s)", statusMessage(elapsed), elapsed, groupToJS(result.group))) {
+			// Refresh the elapsed time and current server status every tick even
+			// while the next controller poll is still in flight.
+			if !push(rw, flusher, statusScript(result, currentElapsed())) {
 				return
 			}
 		}
 	}
+}
+
+func jsString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	return string(b)
+}
+
+// statusScript builds the JS call that updates the loading page. Server-provided
+// progress messages are JSON-quoted so arbitrary text cannot break out of the
+// inline script; the local fallback keeps its historical JS-escaped form.
+func statusScript(result wakeResult, elapsed int) string {
+	if msg := strings.TrimSpace(result.message); msg != "" {
+		return fmt.Sprintf("u(%s,%d,%s)", jsString(msg), elapsed, groupToJS(result.group))
+	}
+	return fmt.Sprintf("u('%s',%d,%s)", statusMessage(elapsed), elapsed, groupToJS(result.group))
 }
 
 // callWake POSTs to the controller wake endpoint. A 200 means the container is
@@ -266,6 +391,8 @@ func (a *AutoStart) callWake(ctx context.Context, host string) (wakeResult, erro
 		return wakeResult{
 			ready:     resp.StatusCode == http.StatusOK,
 			elapsed:   payload.Elapsed,
+			phase:     payload.Phase,
+			message:   payload.Message,
 			group:     payload.Group,
 			container: payload.Container,
 			groupName: payload.GroupName,
@@ -395,18 +522,25 @@ const landingPageHTML = `<!DOCTYPE html>
     .gn { color: #9ca3af; }
     .gr { color: #22c55e; }
     .gw { color: #f59e0b; }
+    .gd { font-size: 0.7rem; color: #9ca3af; margin-top: 0.1rem; }
+    .gl { text-align: left; }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="spinner"></div>
-    <h1>{{H1}}</h1>
-    <p class="subtitle">{{SUBTITLE}}</p>
+    <h1 id="h1">{{H1}}</h1>
+    <p class="subtitle" id="subtitle">{{SUBTITLE}}</p>
     <p id="msg">Starting&hellip;</p>
     <p id="sec"></p>
     <div id="grp"></div>
   </div>
   <script>
+    function t(pageTitle, heading, subtitle) {
+      document.title = pageTitle;
+      document.getElementById('h1').textContent = heading;
+      document.getElementById('subtitle').textContent = subtitle;
+    }
     function u(msg, secs, group) {
       document.getElementById('msg').textContent = msg;
       document.getElementById('sec').textContent = secs + 's elapsed';
@@ -427,9 +561,19 @@ const landingPageHTML = `<!DOCTYPE html>
         name.textContent = c.name;
         var state = document.createElement('span');
         state.className = ready ? 'gr' : 'gw';
-        state.textContent = ready ? '\u2713 ready' : '\u25CF ' + c.status;
+        state.textContent = ready ? '\u2713 ready' : '\u25CF ' + (c.status || 'starting');
+        row.className = 'gi gl';
         row.appendChild(name);
         row.appendChild(state);
+        var detail = c.message || c.health || c.phase || '';
+        if (!ready && detail && detail !== c.status) {
+          row.style.flexWrap = 'wrap';
+          var d = document.createElement('div');
+          d.className = 'gd';
+          d.style.width = '100%';
+          d.textContent = detail;
+          row.appendChild(d);
+        }
         g.appendChild(row);
       });
     }

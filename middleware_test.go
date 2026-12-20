@@ -3,9 +3,11 @@ package traefik_autostart
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -343,5 +345,105 @@ func TestServeHTTPGroupTitle(t *testing.T) {
 	}
 	if !strings.Contains(body, "db") {
 		t.Fatalf("missing group member status")
+	}
+}
+
+func TestServeHTTPStreamsPageBeforeSlowWakeReturns(t *testing.T) {
+	oldInitial, oldInterval := initialWakeWait, pollInterval
+	initialWakeWait = 20 * time.Millisecond
+	pollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { initialWakeWait, pollInterval = oldInitial, oldInterval })
+
+	release := make(chan struct{})
+	var once sync.Once
+	unlock := func() { once.Do(func() { close(release) }) }
+	defer unlock()
+
+	wake := newFakeController(t, func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})
+	mw, _ := New(context.Background(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		&Config{URL: wake.URL, Timeout: 5}, "x")
+
+	front := httptest.NewServer(mw)
+	defer front.Close()
+
+	// Safety net: if the implementation wrongly blocks on the slow wake call,
+	// release it so the test fails on timing instead of hanging forever.
+	go func() {
+		time.Sleep(time.Second)
+		unlock()
+	}()
+
+	start := time.Now()
+	resp, err := front.Client().Get(front.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("loading page took %v to start streaming; want well under 500ms", elapsed)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503", resp.StatusCode)
+	}
+
+	unlock()
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "Starting") || !strings.Contains(string(body), "setTimeout(function(){window.location.reload()},500)") {
+		t.Fatalf("body missing loading page/reload: %q", body)
+	}
+}
+
+func TestServeHTTPShowsServerProgressDetails(t *testing.T) {
+	oldInterval := pollInterval
+	pollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { pollInterval = oldInterval })
+
+	var calls atomic.Int32
+	server := newFakeController(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"elapsed":1,"container":"app","group_name":"stack","phase":"pulling","message":"Pulling image for app…","group":[{"name":"app","status":"starting","phase":"pulling","message":"Pulling image for app…","health":"starting"},{"name":"db","status":"ready"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"elapsed":2,"group_name":"stack","group":[{"name":"app","status":"ready"},{"name":"db","status":"ready"}]}`))
+	})
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	mw, _ := New(context.Background(), next, &Config{URL: server.URL, Timeout: 5}, "x")
+
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.local/", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`Pulling image for app…`,
+		`"phase":"pulling"`,
+		`"message":"Pulling image for app…"`,
+		`"health":"starting"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q", want)
+		}
+	}
+}
+
+func TestStatusScriptQuotesServerMessages(t *testing.T) {
+	res := wakeResult{message: `Pull </script><script>alert('x')</script> & "done"`}
+	got := statusScript(res, 4)
+	if strings.Contains(got, "</script>") {
+		t.Fatalf("script-breaking message was not escaped: %s", got)
+	}
+	if !strings.HasPrefix(got, `u("`) {
+		t.Fatalf("server message should be double-quoted JSON: %s", got)
+	}
+	if !strings.Contains(got, `\u003c/script\u003e`) {
+		t.Fatalf("expected HTML-sensitive characters escaped: %s", got)
 	}
 }

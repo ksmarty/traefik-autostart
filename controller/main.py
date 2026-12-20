@@ -295,6 +295,7 @@ class Controller:
         self.start_times: dict[str, datetime] = {}
         self.last_request: dict[str, datetime] = {}
         self.tasks: dict[str, asyncio.Task] = {}  # key -> activation task
+        self.progress: dict[str, dict[str, str]] = {}  # container -> current start stage
 
         self.subscribers: set[asyncio.Queue] = set()
         self.history: deque[dict] = deque(maxlen=EVENT_HISTORY_SIZE)
@@ -336,6 +337,7 @@ class Controller:
         else:
             status = container.status
         last = self.last_request.get(container.name)
+        prog = self.progress.get(container.name) if container.name in self.starting else None
         return {
             "name": container.name,
             "short_id": container.short_id,
@@ -346,6 +348,8 @@ class Controller:
             "service": container.service,
             "project": container.project,
             "group": container.group,
+            "phase": prog["phase"] if prog else None,
+            "message": prog["message"] if prog else None,
         }
 
     async def list_views(self) -> list[dict[str, Any]]:
@@ -358,17 +362,52 @@ class Controller:
             raise HTTPException(status_code=404, detail=f"Managed container not found: {name}")
         return container
 
-    def group_status(self, members: list[Container]) -> list[dict[str, str]]:
-        result = []
+    def group_status(self, members: list[Container]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
         for c in members:
             if c.name in self.starting:
-                status = "starting"
+                item: dict[str, Any] = {"name": c.name, "status": "starting"}
+                prog = self.progress.get(c.name)
+                if prog:
+                    item["phase"] = prog["phase"]
+                    item["message"] = prog["message"]
+                item["health"] = c.health
+                result.append(item)
             elif c.status == "running":
-                status = "ready"
+                result.append({"name": c.name, "status": "ready"})
             else:
-                status = c.status
-            result.append({"name": c.name, "status": status})
+                result.append({"name": c.name, "status": c.status})
         return result
+
+    async def set_progress(self, name: str, phase: str, message: str, *, broadcast: bool = True) -> None:
+        """Record the current start stage for a container and notify SSE clients."""
+        previous = self.progress.get(name)
+        if previous and previous.get("phase") == phase and previous.get("message") == message:
+            return
+        self.progress[name] = {"phase": phase, "message": message}
+        if broadcast:
+            await self.broadcast(
+                {
+                    "type": "progress",
+                    "container": name,
+                    "phase": phase,
+                    "message": message,
+                }
+            )
+
+    def activation_progress(
+        self, container: Container, members: list[Container]
+    ) -> tuple[str, str]:
+        """Pick the most relevant current progress message for a 202 /wake body."""
+        ordered = [container] + [c for c in members if c.name != container.name]
+        for c in ordered:
+            if c.name in self.starting:
+                prog = self.progress.get(c.name)
+                if prog:
+                    return prog.get("phase", "starting"), prog.get("message", f"Starting {c.name}\u2026")
+        if container.name in self.starting:
+            return "starting", f"Starting {container.name}\u2026"
+        return "starting", f"Starting containers for {container.service}\u2026"
 
     # ── container discovery ──────────────────────────────────────────────────
 
@@ -425,7 +464,12 @@ class Controller:
 
     # ── starting / stopping ──────────────────────────────────────────────────
 
-    async def wait_healthy(self, name: str, timeout: float | None = None) -> bool:
+    async def wait_healthy(
+        self,
+        name: str,
+        timeout: float | None = None,
+        on_poll: Any | None = None,
+    ) -> bool:
         """Wait until the container is running and past its healthcheck start period."""
         timeout = self.settings.start_timeout if timeout is None else timeout
         deadline = asyncio.get_running_loop().time() + timeout
@@ -433,6 +477,13 @@ class Controller:
             container = await self.docker.inspect(name)
             if container is None:
                 return False
+            if on_poll is not None:
+                try:
+                    result = on_poll(container)
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception as exc:
+                    log.debug("health poll callback failed for %s: %s", name, exc)
             if container.status == "running" and container.health != "starting":
                 return True
             if container.status in ("exited", "dead"):
@@ -441,32 +492,99 @@ class Controller:
                 return False
             await asyncio.sleep(HEALTH_POLL_INTERVAL)
 
-    async def wait_for_traefik_backend(self, host: str) -> bool:
+    async def wait_for_traefik_backend(
+        self, host: str, on_poll: Any | None = None
+    ) -> bool:
         """Wait until Traefik reports at least one UP server for host's router."""
         deadline = asyncio.get_running_loop().time() + TRAEFIK_WAIT_TIMEOUT
         host = host.lower()
         while True:
+            info: dict[str, Any] = {
+                "router_found": False,
+                "server_statuses": [],
+                "error": None,
+            }
             try:
                 data = await self.traefik.rawdata()
             except Exception as exc:
                 log.debug("Traefik rawdata poll failed: %s", exc)
                 data = None
+                info["error"] = str(exc)
             if data:
                 services = data.get("services") or {}
                 for router in (data.get("routers") or {}).values():
                     if host not in rule_hosts(router.get("rule", "")):
                         continue
+                    info["router_found"] = True
                     service_name = router.get("service", "")
                     for key in (service_name, f"{service_name}@docker"):
                         servers = (
                             (services.get(key) or {}).get("loadBalancer") or {}
                         ).get("servers") or []
-                        if any(s.get("status") == "UP" for s in servers):
-                            return True
+                        if servers:
+                            info["server_statuses"] = [
+                                str(s.get("status") or "UNKNOWN") for s in servers
+                            ]
+                            if any(s.get("status") == "UP" for s in servers):
+                                if on_poll is not None:
+                                    try:
+                                        result = on_poll(info)
+                                        if asyncio.iscoroutine(result):
+                                            await result
+                                    except Exception:
+                                        pass
+                                return True
+                            break
+            if on_poll is not None:
+                try:
+                    result = on_poll(info)
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception:
+                    pass
             if asyncio.get_running_loop().time() >= deadline:
                 log.warning("Traefik did not register a backend for %s in time", host)
                 return False
             await asyncio.sleep(TRAEFIK_WAIT_INTERVAL)
+
+    def _health_reporter(self, name: str):
+        async def report(container: Container) -> None:
+            if container.status != "running":
+                await self.set_progress(
+                    name,
+                    "starting",
+                    f"{name} is {container.status}; waiting for it to run\u2026",
+                )
+            elif container.health == "starting":
+                await self.set_progress(
+                    name,
+                    "healthcheck",
+                    f"{name} is running; waiting for its health check\u2026",
+                )
+            elif container.health == "unhealthy":
+                await self.set_progress(
+                    name,
+                    "healthcheck",
+                    f"{name} is running but its health check is unhealthy\u2026",
+                )
+        return report
+
+    async def _track_health(self, name: str) -> bool:
+        healthy = await self.wait_healthy(name, on_poll=self._health_reporter(name))
+        if not healthy:
+            return False
+        updated = None
+        try:
+            updated = await self.docker.inspect(name)
+        except Exception:
+            pass
+        health = updated.health if updated else "healthy"
+        if health == "running":
+            message = f"{name} is running (no health check)\u2026"
+        else:
+            message = f"{name} is running (health: {health})\u2026"
+        await self.set_progress(name, "healthy", message)
+        return True
 
     def _spawn_activation(
         self,
@@ -479,6 +597,10 @@ class Controller:
         for c in to_start:
             self.starting.add(c.name)
             self.start_times[c.name] = now
+            self.progress[c.name] = {
+                "phase": "queued",
+                "message": f"Queued to start {c.name}\u2026",
+            }
 
         task = asyncio.create_task(self._activate(key, target, host, to_start))
         self.tasks[key] = task
@@ -501,12 +623,57 @@ class Controller:
         async def start_one(c: Container) -> bool:
             is_target = c.name == target_name
             try:
+                await self.set_progress(
+                    c.name, "starting", f"Requesting Docker start for {c.name}\u2026"
+                )
                 await self.docker.start(c.name)
-                healthy = await self.wait_healthy(c.name)
+                await self.set_progress(
+                    c.name,
+                    "starting",
+                    f"Docker start requested for {c.name}; waiting for it to run\u2026",
+                )
+                healthy = await self._track_health(c.name)
                 if not healthy:
-                    raise DockerError(f"container {c.name} did not become healthy in time")
+                    detail = "container did not become healthy in time"
+                    try:
+                        current = await self.docker.inspect(c.name)
+                    except Exception:
+                        current = None
+                    if current is not None:
+                        detail = f"status={current.status}, health={current.health}"
+                    raise DockerError(f"{c.name} is not healthy ({detail})")
                 if is_target:
-                    await self.wait_for_traefik_backend(host)
+                    await self.set_progress(
+                        c.name,
+                        "traefik",
+                        f"Waiting for Traefik to route {host} to {c.name}\u2026",
+                    )
+
+                    async def report_traefik(info: dict[str, Any]) -> None:
+                        if info.get("error"):
+                            message = (
+                                f"Traefik API unavailable while waiting for {host}; retrying\u2026"
+                            )
+                        elif not info.get("router_found"):
+                            message = f"Traefik has no router for {host} yet; waiting\u2026"
+                        elif info.get("server_statuses"):
+                            statuses = ", ".join(info["server_statuses"])
+                            message = f"Traefik backend for {host}: {statuses}\u2026"
+                        else:
+                            message = (
+                                f"Traefik router found for {host}; waiting for backend servers\u2026"
+                            )
+                        await self.set_progress(c.name, "traefik", message)
+
+                    registered = await self.wait_for_traefik_backend(
+                        host, on_poll=report_traefik
+                    )
+                    if registered:
+                        await self.set_progress(
+                            c.name,
+                            "traefik",
+                            f"Traefik backend is up for {host}\u2026",
+                        )
                 self.starting.discard(c.name)
                 updated = None
                 try:
@@ -539,9 +706,9 @@ class Controller:
                         "type": "error",
                         "container": c.name,
                         "message": (
-                            f"Failed to start container for host: {host}"
+                            f"Failed to start {c.name} for host {host}: {exc}"
                             if is_target
-                            else f"Failed to start container in group '{c.group}'"
+                            else f"Failed to start {c.name} in group '{c.group}': {exc}"
                         ),
                         "state": self.view(updated) if updated else None,
                     }
@@ -549,6 +716,7 @@ class Controller:
                 return False
             finally:
                 self.starting.discard(c.name)
+                self.progress.pop(c.name, None)
 
         try:
             results = await asyncio.gather(
@@ -561,6 +729,7 @@ class Controller:
             for c in to_start:
                 self.starting.discard(c.name)
                 self.start_times.pop(c.name, None)
+                self.progress.pop(c.name, None)
 
     async def wake(self, host: str) -> tuple[int, dict[str, Any]]:
         """Ensure the container(s) serving host are awake. Returns (HTTP status, body)."""
@@ -623,11 +792,14 @@ class Controller:
 
         start_time = self.start_times.get(container.name, now)
         elapsed = max(0, int((now - start_time).total_seconds()))
+        phase, message = self.activation_progress(container, members)
         return 202, {
             "status": "starting",
             "container": container.name,
             "group_name": container.group,
             "elapsed": elapsed,
+            "phase": phase,
+            "message": message,
             "group": self.group_status(members),
         }
 
@@ -643,6 +815,10 @@ class Controller:
         self.last_request[container.name] = now
         self.starting.add(container.name)
         self.start_times[container.name] = now
+        self.progress[container.name] = {
+            "phase": "queued",
+            "message": f"Queued to start {container.name} (manual)\u2026",
+        }
         await self.broadcast(
             {
                 "type": "starting",
@@ -651,11 +827,24 @@ class Controller:
                 "state": self.view(container),
             }
         )
+        healthy = False
+        reason = "did not become healthy in time"
         try:
+            await self.set_progress(
+                container.name,
+                "starting",
+                f"Requesting Docker start for {container.name}\u2026",
+            )
             await self.docker.start(container.name)
-            healthy = await self.wait_healthy(container.name)
+            await self.set_progress(
+                container.name,
+                "starting",
+                f"Docker start requested for {container.name}; waiting for it to run\u2026",
+            )
+            healthy = await self._track_health(container.name)
         except Exception as exc:
             log.warning("manual start of %s failed: %s", name, exc)
+            reason = str(exc)
             healthy = False
         finally:
             self.starting.discard(container.name)
@@ -666,16 +855,19 @@ class Controller:
             updated = await self.docker.inspect(container.name)
         except Exception:
             pass
+        self.progress.pop(container.name, None)
         if not healthy:
             await self.broadcast(
                 {
                     "type": "error",
                     "container": container.name,
-                    "message": f"Failed to start container: {name}",
+                    "message": f"Failed to start container {name}: {reason}",
                     "state": self.view(updated) if updated else None,
                 }
             )
-            raise HTTPException(status_code=500, detail=f"Failed to start container: {name}")
+            raise HTTPException(
+                status_code=500, detail=f"Failed to start container: {name} ({reason})"
+            )
 
         await self.broadcast(
             {

@@ -432,8 +432,11 @@ def test_wake_failed_start_broadcasts_error_and_can_retry():
         await asyncio.gather(*list(controller.tasks.values()))
         assert "app" not in controller.starting
         assert controller.tasks == {}
-        event_types = [queue.get_nowait()["type"] for _ in range(queue.qsize())]
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        event_types = [e["type"] for e in events]
         assert "error" in event_types
+        error = next(e for e in events if e["type"] == "error")
+        assert "failed to start app" in error["message"]
 
         docker.fail_start.clear()
         status, _ = await controller.wake("app.local")
@@ -441,6 +444,127 @@ def test_wake_failed_start_broadcasts_error_and_can_retry():
         await asyncio.gather(*list(controller.tasks.values()))
         status, _ = await controller.wake("app.local")
         assert status == 200
+
+    asyncio.run(run())
+
+
+def test_wake_reports_verbose_progress_messages():
+    async def run():
+        containers = [
+            make_container("app", "exited", group="stack"),
+            make_container("db", "exited", group="stack"),
+        ]
+        controller, docker, _ = make_controller(containers)
+        queue: asyncio.Queue = asyncio.Queue()
+        controller.subscribers.add(queue)
+
+        gate = asyncio.Event()
+        original_start = docker.start
+
+        async def slow_start(name: str) -> None:
+            await gate.wait()
+            await original_start(name)
+
+        docker.start = slow_start
+
+        status, body = await controller.wake("app.local")
+        assert status == 202
+        assert body["phase"] in {"queued", "starting"}
+        assert body["message"]
+
+        await asyncio.sleep(0.02)
+        status, body = await controller.wake("app.local")
+        assert status == 202
+        assert body["phase"] == "starting"
+        assert body["message"] == "Requesting Docker start for app\u2026"
+        members = {m["name"]: m for m in body["group"]}
+        assert members["app"]["phase"] == "starting"
+        assert members["app"]["message"] == "Requesting Docker start for app\u2026"
+        assert members["app"]["health"] == "exited"
+
+        gate.set()
+        await asyncio.gather(*list(controller.tasks.values()))
+
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        progress = [e for e in events if e["type"] == "progress"]
+        assert any(e["phase"] == "starting" and "Requesting Docker start" in e["message"] for e in progress)
+        assert any(e["type"] == "ready" for e in events)
+
+    asyncio.run(run())
+
+
+def test_health_poll_reports_status_and_health_transitions():
+    async def run():
+        controller, docker, _ = make_controller([make_container("app", "exited")])
+        queue: asyncio.Queue = asyncio.Queue()
+        controller.subscribers.add(queue)
+
+        states = iter([
+            ("created", "created"),
+            ("running", "starting"),
+            ("running", "starting"),
+            ("running", "healthy"),
+            ("running", "healthy"),
+        ])
+
+        async def staged_inspect(name: str):
+            status, health = next(states)
+            return dataclasses.replace(docker.containers[name], status=status, health=health)
+
+        docker.inspect = staged_inspect
+        old_interval = main.HEALTH_POLL_INTERVAL
+        main.HEALTH_POLL_INTERVAL = 0.001
+        try:
+            assert await controller._track_health("app") is True
+        finally:
+            main.HEALTH_POLL_INTERVAL = old_interval
+
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        messages = [e["message"] for e in events if e["type"] == "progress"]
+        assert any("waiting for it to run" in m for m in messages)
+        assert any("waiting for its health check" in m for m in messages)
+        assert any("is running (health: healthy)" in m for m in messages)
+
+    asyncio.run(run())
+
+
+def test_wait_for_traefik_backend_reports_server_statuses():
+    async def run():
+        controller, _, traefik = make_controller([make_container("app", "running")])
+        down = {
+            "routers": {"app@docker": {"rule": "Host(`app.local`)", "service": "app@docker"}},
+            "services": {"app@docker": {"loadBalancer": {"servers": [{"status": "DOWN"}]}}},
+        }
+        up = {
+            "routers": {"app@docker": {"rule": "Host(`app.local`)", "service": "app@docker"}},
+            "services": {"app@docker": {"loadBalancer": {"servers": [{"status": "UP"}]}}},
+        }
+        responses = iter([down, down, up])
+
+        async def rawdata():
+            return next(responses)
+
+        traefik.rawdata = rawdata
+        seen: list[dict] = []
+
+        async def report(info: dict) -> None:
+            seen.append(dict(info))
+
+        old_interval = main.TRAEFIK_WAIT_INTERVAL
+        main.TRAEFIK_WAIT_INTERVAL = 0.001
+        try:
+            assert await controller.wait_for_traefik_backend("app.local", on_poll=report) is True
+        finally:
+            main.TRAEFIK_WAIT_INTERVAL = old_interval
+
+        assert len(seen) >= 3
+        assert seen[0]["router_found"] is True
+        assert seen[0]["server_statuses"] == ["DOWN"]
+        assert seen[-1]["server_statuses"] == ["UP"]
 
     asyncio.run(run())
 

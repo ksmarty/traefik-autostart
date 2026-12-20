@@ -147,6 +147,7 @@
                           <span class="w-1.5 h-1.5 rounded-full" :style="dotStyle(c)"></span>
                           <span x-text="displayStatus(c)"></span>
                         </span>
+                        <div class="mt-1 text-xs text-gray-400 max-w-xs" x-show="c.message" x-text="c.message"></div>
                       </td>
 
                       <!-- Stop delay -->
@@ -237,7 +238,7 @@
                 <div class="px-5 py-2.5 flex items-start gap-3">
                   <span class="mt-1.5 shrink-0 w-2 h-2 rounded-full"
                     :class="{
-                      'bg-blue-400':   ev.type === 'starting',
+                      'bg-blue-400':   ev.type === 'starting' || ev.type === 'progress',
                       'bg-green-400':  ev.type === 'ready' || ev.type === 'manual_start',
                       'bg-red-400':    ev.type === 'auto_stop' || ev.type === 'manual_stop',
                       'bg-yellow-400': ev.type === 'error'
@@ -443,6 +444,20 @@
             if (data.type !== 'request') {
               this.events.unshift({ ...data, timestamp: data.timestamp || new Date().toISOString() });
               if (this.events.length > 100) this.events.length = 100;
+            }
+
+            // Progress events carry only the current stage; merge them into the
+            // matching row so the dashboard shows live startup detail between syncs.
+            if (data.type === 'progress' && data.container) {
+              const idx = this.containers.findIndex(c => c.name === data.container);
+              if (idx >= 0) {
+                this.containers.splice(idx, 1, {
+                  ...this.containers[idx],
+                  status: 'starting',
+                  phase: data.phase,
+                  message: data.message,
+                });
+              }
             }
 
             // State-changing events carry the updated container dict inline.
