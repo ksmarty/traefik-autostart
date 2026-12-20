@@ -101,6 +101,7 @@ class Container:
     status: str  # Docker State.Status (running, exited, ...)
     health: str  # Docker health status, or status when no healthcheck exists
     labels: dict[str, str]
+    started_at: datetime | None = None  # Docker State.StartedAt when running
 
     @property
     def short_id(self) -> str:
@@ -123,6 +124,24 @@ class Container:
         return self.labels.get("autostart.stop-delay", "not set")
 
 
+def _parse_docker_time(value: Any) -> datetime | None:
+    """Parse Docker's RFC3339 timestamps (which may carry nanoseconds)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # fromisoformat accepts at most microseconds; trim nanosecond precision.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _parse_inspect(data: dict[str, Any]) -> Container:
     state = data.get("State") or {}
     status = state.get("Status") or "unknown"
@@ -133,6 +152,7 @@ def _parse_inspect(data: dict[str, Any]) -> Container:
         status=status,
         health=health,
         labels=(data.get("Config") or {}).get("Labels") or {},
+        started_at=_parse_docker_time(state.get("StartedAt")),
     )
 
 
@@ -940,10 +960,40 @@ class Controller:
 
     # ── background loops ─────────────────────────────────────────────────────
 
+    def _adopt_running(self, managed: list[Container], now: datetime) -> None:
+        """Seed timers for running containers with no recorded request.
+
+        ``last_request`` only lives in memory. Without this, recreating the
+        controller orphaned every already-running container: no timer existed,
+        so ``check_inactivity`` skipped it forever. Use Docker's StartedAt as
+        the best known last-activity time; fall back to now if unavailable.
+        """
+        for c in managed:
+            if c.status != "running" or c.name in self.starting:
+                continue
+            if c.name in self.last_request:
+                continue
+            started = c.started_at
+            if started is None or started > now:
+                started = now
+            self.last_request[c.name] = started
+            log.info(
+                "adopted already-running container %s (last activity %s)",
+                c.name,
+                started.isoformat(),
+            )
+
+    async def adopt_running_containers(self) -> None:
+        """Called at startup so pre-existing running containers get timers."""
+        managed = await self.docker.list_managed()
+        self._adopt_running(managed, _utcnow())
+
     async def check_inactivity(self) -> None:
         """Stop containers (and their groups) that have been idle past stop-delay."""
         managed = await self.docker.list_managed()
         now = _utcnow()
+        # Also adopt containers that show up later (e.g. started outside the API).
+        self._adopt_running(managed, now)
 
         units: dict[str, list[Container]] = {}
         for c in managed:
@@ -1008,11 +1058,11 @@ class Controller:
 
     async def inactivity_loop(self) -> None:
         while True:
-            await asyncio.sleep(INACTIVITY_INTERVAL)
             try:
                 await self.check_inactivity()
             except Exception:
                 log.exception("inactivity check failed")
+            await asyncio.sleep(INACTIVITY_INTERVAL)
 
     async def sync_loop(self) -> None:
         while True:
@@ -1031,6 +1081,10 @@ class Controller:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     controller: Controller = app.state.controller
+    try:
+        await controller.adopt_running_containers()
+    except Exception:
+        log.exception("startup: failed to adopt already-running containers")
     tasks = [
         asyncio.create_task(controller.inactivity_loop()),
         asyncio.create_task(controller.sync_loop()),

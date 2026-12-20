@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -33,6 +33,7 @@ def make_container(
     group: str | None = None,
     stop_delay: str | None = None,
     labels: dict[str, str] | None = None,
+    started_at: datetime | None = None,
 ) -> Container:
     lbl = dict(labels or {})
     lbl["autostart.enable"] = "true"
@@ -47,6 +48,7 @@ def make_container(
         status=status,
         health=health,
         labels=lbl,
+        started_at=started_at,
     )
 
 
@@ -74,7 +76,7 @@ class FakeDocker:
         self.started.append(name)
         if name in self.fail_start:
             raise DockerError(f"failed to start {name}")
-        self._set(name, status="running", health="healthy")
+        self._set(name, status="running", health="healthy", started_at=main._utcnow())
 
     async def stop(self, name: str) -> None:
         self.stopped.append(name)
@@ -170,7 +172,11 @@ def test_docker_inspect_parses_health_and_labels():
             json={
                 "Id": "abcdef0123456789",
                 "Name": "/app",
-                "State": {"Status": "running", "Health": {"Status": "starting"}},
+                "State": {
+                    "Status": "running",
+                    "Health": {"Status": "starting"},
+                    "StartedAt": "2026-12-20T10:00:00.123456789Z",
+                },
                 "Config": {"Labels": {"autostart.enable": "true", "autostart.group": "g"}},
             },
         )
@@ -188,6 +194,7 @@ def test_docker_inspect_parses_health_and_labels():
         assert c.health == "starting"
         assert c.group == "g"
         assert c.stop_delay == "not set"
+        assert c.started_at == datetime(2026, 12, 20, 10, 0, 0, 123456, tzinfo=timezone.utc)
 
     asyncio.run(run())
 
@@ -672,15 +679,65 @@ def test_inactivity_skips_recent_and_starting_containers():
     asyncio.run(run())
 
 
-def test_inactivity_never_stops_container_never_awake():
+def test_inactivity_adopts_untracked_running_container():
+    """A container without a timer is adopted, then stopped after stop-delay."""
     async def run():
         controller, docker, _ = make_controller(
             [make_container("app", "running", stop_delay="1s")]
         )
         await controller.check_inactivity()
         assert docker.stopped == []
+        assert "app" in controller.last_request
+
+        controller.last_request["app"] = main._utcnow() - timedelta(seconds=2)
+        await controller.check_inactivity()
+        assert docker.stopped == ["app"]
 
     asyncio.run(run())
+
+
+def test_adopt_running_uses_docker_started_at_so_idle_containers_stop_after_restart():
+    async def run():
+        started = main._utcnow() - timedelta(minutes=20)
+        containers = [
+            make_container("app", "running", stop_delay="10m", started_at=started),
+            make_container("db", "running", group="stack", stop_delay="10m", started_at=started),
+        ]
+        controller, docker, _ = make_controller(containers)
+
+        # Simulates a freshly recreated controller with empty in-memory timers.
+        await controller.adopt_running_containers()
+        assert controller.last_request["app"] == started
+        assert controller.last_request["db"] == started
+
+        await controller.check_inactivity()
+        assert sorted(docker.stopped) == ["app", "db"]
+
+    asyncio.run(run())
+
+
+def test_adopt_running_falls_back_to_now_when_started_at_missing():
+    async def run():
+        controller, _, _ = make_controller([make_container("app", "running", stop_delay="10m")])
+        before = main._utcnow()
+        await controller.adopt_running_containers()
+        assert controller.last_request["app"] >= before
+
+    asyncio.run(run())
+
+
+def test_startup_adopts_already_running_containers():
+    app, _ = _client([
+        make_container(
+            "app",
+            "running",
+            stop_delay="10m",
+            started_at=main._utcnow() - timedelta(minutes=1),
+        )
+    ])
+    with TestClient(app):
+        controller = app.state.controller
+        assert "app" in controller.last_request
 
 
 # ─── HTTP API ────────────────────────────────────────────────────────────────

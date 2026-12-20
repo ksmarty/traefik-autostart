@@ -8,6 +8,8 @@ Wake-on-request for Docker containers. Keeps services stopped when idle, starts 
 3. The plugin streams a loading page immediately (even while the first controller call is still in flight), shows live startup stages reported by the controller (Docker start, health check, Traefik registration), then reloads once the container is ready.
 4. After `autostart.stop-delay` with no requests, the controller stops the container again.
 
+If the controller is recreated, already-running managed containers are adopted automatically using Docker's `StartedAt` timestamp as their last-activity baseline, so they are still stopped once `autostart.stop-delay` has elapsed (no `STOP_ON_STARTUP` needed).
+
 ## Requirements
 
 - Traefik v3.6+ (required for `traefik.docker.allownonrunning=true`; older versions drop the router while the container is stopped, so requests 404 before the plugin runs) with experimental plugins enabled
