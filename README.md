@@ -10,7 +10,7 @@ Wake-on-request for Docker containers. Keeps services stopped when idle, starts 
 
 ## Requirements
 
-- Traefik v3 with experimental plugins enabled
+- Traefik v3.6+ (required for `traefik.docker.allownonrunning=true`; older versions drop the router while the container is stopped, so requests 404 before the plugin runs) with experimental plugins enabled
 - Docker socket access for the controller
 - Traefik API access (for backend readiness checks)
 
@@ -130,7 +130,7 @@ Containers without `autostart.enable=true` are visible in the dashboard but are 
 ```yaml
 services:
   traefik:
-    image: traefik:v3.1
+    image: traefik:v3.8
     restart: unless-stopped
     command:
       - --api.insecure=true
@@ -212,8 +212,11 @@ cd controller && ../.venv/bin/pytest -q
 ## Troubleshooting
 
 **Plugin not loading**
-- Confirm you're using Traefik v3 with experimental plugins enabled
+- Confirm you're using Traefik v3.6+ with experimental plugins enabled
 - Check Traefik logs for plugin errors
+
+**Loading page never appears / Traefik returns 404 while the container is stopped**
+- Upgrade to Traefik v3.6+ and set `traefik.docker.allownonrunning=true` on the container. Before v3.6, Traefik removes the router when the container stops, so the plugin middleware is never reached.
 
 **Container not found for host**
 - Ensure `autostart.enable=true` is set on the container
