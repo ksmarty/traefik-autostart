@@ -3,28 +3,25 @@
 Wake-on-request for Docker containers. Keeps services stopped when idle, starts them automatically when traffic arrives, and stops them again after a configurable inactivity timeout.
 
 **How it works:**
-1. The Traefik plugin intercepts a request and calls the controller
-2. The controller starts the target container and waits until it's healthy
-3. The request is forwarded — a loading page is shown in the meantime
-4. After `autostart.stop-delay` of inactivity, the controller stops the container
-
----
+1. A request reaches Traefik; the plugin asks the controller to wake the target container.
+2. The controller starts the container (and any group members) and waits until it is healthy and Traefik has registered a healthy backend.
+3. The plugin streams a loading page while this happens, then reloads once the container is ready.
+4. After `autostart.stop-delay` with no requests, the controller stops the container again.
 
 ## Requirements
 
-- Traefik v3
-- Docker with socket access
-
----
+- Traefik v3 with experimental plugins enabled
+- Docker socket access for the controller
+- Traefik API access (for backend readiness checks)
 
 ## 1. Configure Traefik
 
-Enable the plugin via static config:
+Enable the plugin via static config (current release: `v0.6.0`):
 
 **CLI flags**
 ```
 --experimental.plugins.autostart.modulename=github.com/ksmarty/traefik-autostart
---experimental.plugins.autostart.version=v0.5.8
+--experimental.plugins.autostart.version=v0.6.0
 ```
 
 **YAML** (`traefik.yml`)
@@ -33,15 +30,24 @@ experimental:
   plugins:
     autostart:
       modulename: github.com/ksmarty/traefik-autostart
-      version: v0.5.8
+      version: v0.6.0
 ```
 
 **TOML** (`traefik.toml`)
 ```toml
 [experimental.plugins.autostart]
   modulename = "github.com/ksmarty/traefik-autostart"
-  version = "v0.5.8"
+  version = "v0.6.0"
 ```
+
+For local development, load the plugin from disk instead of the plugin catalog:
+
+```toml
+[experimental.localPlugins.autostart]
+  moduleName = "github.com/ksmarty/traefik-autostart"
+```
+
+The repository includes a ready-to-run local setup in `docker-compose.yml` and `traefik-config/` (`docker compose up -d`).
 
 ### Dynamic config (middleware definition)
 
@@ -51,11 +57,10 @@ http:
     autostart:
       plugin:
         autostart:
-          timeout: 30                        # seconds to wait for container to become ready
+          timeout: 60                        # max seconds the loading page waits before asking the browser to retry
           url: http://controller:5000/wake   # controller address
+          token: change-me                   # optional, required only if CONTROLLER_TOKEN is set
 ```
-
----
 
 ## 2. Run the controller
 
@@ -74,15 +79,17 @@ docker run -d \
 
 **docker compose**
 ```yaml
-controller:
-  image: ghcr.io/ksmarty/traefik-autostart:latest
-  restart: unless-stopped
-  volumes:
-    - /var/run/docker.sock:/var/run/docker.sock
-  environment:
-    - TRAEFIK_API_URL=http://traefik:8080
-  ports:
-    - "5000:5000"
+services:
+  controller:
+    image: ghcr.io/ksmarty/traefik-autostart:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TRAEFIK_API_URL=http://traefik:8080
+      # - CONTROLLER_TOKEN=change-me
+    ports:
+      - "5000:5000"
 ```
 
 **Environment variables**
@@ -91,8 +98,9 @@ controller:
 |---|---|---|
 | `TRAEFIK_API_URL` | `http://traefik:8080` | Traefik API endpoint |
 | `DOCKER_SOCKET` | `/var/run/docker.sock` | Docker socket path |
-
----
+| `CONTROLLER_TOKEN` | *(empty)* | Optional bearer token required by `POST /wake`, `/containers/{name}/start`, `/containers/{name}/stop`, and `/groups/{name}/stop`. Also accepts `Authorization: Bearer <token>` or `X-Controller-Token`. |
+| `STOP_ON_STARTUP` | `false` | If `true`, stop all managed running containers when the controller starts. |
+| `START_TIMEOUT` | `60` | Max seconds the controller waits for a container to become healthy and registered in Traefik. |
 
 ## 3. Label your containers
 
@@ -112,17 +120,17 @@ labels:
 
 | Label | Default | Description |
 |---|---|---|
-| `autostart.stop-delay` | `10m` | Idle time before the container is stopped (`30s`, `5m`, `1h`) |
-| `autostart.group` | — | Stop/start multiple containers together |
+| `autostart.stop-delay` | `10m` | Idle time before the container is stopped (`30s`, `5m`, `1h`, `1d`) |
+| `autostart.group` | — | Start/stop multiple containers as one unit |
 
----
+Containers without `autostart.enable=true` are visible in the dashboard but are never started or stopped by the controller.
 
 ## Full docker-compose example
 
 ```yaml
 services:
   traefik:
-    image: traefik:v3
+    image: traefik:v3.1
     restart: unless-stopped
     command:
       - --api.insecure=true
@@ -131,13 +139,13 @@ services:
       - --providers.file.directory=/etc/traefik/dynamic
       - --entrypoints.web.address=:80
       - --experimental.plugins.autostart.modulename=github.com/ksmarty/traefik-autostart
-      - --experimental.plugins.autostart.version=v0.5.8
+      - --experimental.plugins.autostart.version=v0.6.0
     ports:
       - "80:80"
       - "8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./dynamic.yml:/etc/traefik/dynamic/dynamic.yml:ro
+      - ./traefik-config:/etc/traefik/dynamic:ro
 
   controller:
     image: ghcr.io/ksmarty/traefik-autostart:latest
@@ -146,6 +154,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TRAEFIK_API_URL=http://traefik:8080
+    ports:
+      - "5000:5000"
     depends_on:
       - traefik
 
@@ -161,22 +171,20 @@ services:
       - "traefik.http.services.myapp.loadbalancer.server.port=80"
 ```
 
-`dynamic.yml`:
+`traefik-config/dynamic.yaml`:
 ```yaml
 http:
   middlewares:
     autostart:
       plugin:
         autostart:
-          timeout: 30
+          timeout: 60
           url: http://controller:5000/wake
 ```
 
----
-
 ## Grouping containers
 
-Containers in the same group start and stop together. If any container in the group goes idle, all containers in the group are stopped.
+Containers with the same `autostart.group` start and stop together. A request to the hostname of any member wakes every stopped member. The group is considered active while any member receives traffic; once `stop-delay` has elapsed since the most recent request to any member (using the shortest `stop-delay` in the group), all members are stopped.
 
 ```yaml
 labels:
@@ -185,13 +193,21 @@ labels:
   - "autostart.stop-delay=5m"
 ```
 
----
-
 ## Controller dashboard
 
-The controller exposes a web dashboard at `http://controller:5000/` showing live container status, last request times, and manual start/stop controls.
+The controller exposes a web dashboard at `http://controller:5000/` showing live container status, last request times, and manual start/stop controls. State updates are pushed over SSE at `/events`; recent events are available at `/events/history`. If `CONTROLLER_TOKEN` is set, the dashboard prompts for it when you trigger a manual action.
 
----
+## Development
+
+```bash
+# Go plugin tests
+go test ./...
+
+# Controller tests
+python -m venv .venv
+.venv/bin/pip install -r controller/requirements-dev.txt
+cd controller && ../.venv/bin/pytest -q
+```
 
 ## Troubleshooting
 
@@ -205,7 +221,10 @@ The controller exposes a web dashboard at `http://controller:5000/` showing live
 - Check that `TRAEFIK_API_URL` points to the Traefik API port (default `8080`)
 - Verify `traefik.docker.allownonrunning=true` is set so the route exists while stopped
 
+**Controller returns 401**
+- `CONTROLLER_TOKEN` is set; configure the same `token` in the middleware and restart Traefik
+
 **Container starts but request isn't forwarded**
-- The controller returns 200 only after the container is `running` (with health check: `healthy`)
-- Increase `timeout` in the middleware config if your container takes longer to start
+- The controller returns 200 only after the container is `running` (and `healthy` when a health check is defined) and Traefik reports a healthy backend
+- Increase `START_TIMEOUT` (controller) and `timeout` (middleware) if the container takes longer to start
 - Check controller logs: `docker logs controller`

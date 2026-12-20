@@ -13,10 +13,10 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v2
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -30,18 +30,21 @@ jobs:
 
       - name: Determine tags
         id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          BRANCH=${{ github.ref_name }}
-          TAGS="ghcr.io/${{ github.repository }}:${{ github.sha }}"
-          
+          TAGS="ghcr.io/$REPO:$SHA"
+
           if [[ "$BRANCH" == "main" ]]; then
-            TAGS="$TAGS,ghcr.io/${{ github.repository }}:latest,ghcr.io/${{ github.repository }}:main"
+            TAGS="$TAGS,ghcr.io/$REPO:latest,ghcr.io/$REPO:main"
           else
             SAFE_BRANCH=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
-            TAGS="$TAGS,ghcr.io/${{ github.repository }}:$SAFE_BRANCH"
+            TAGS="$TAGS,ghcr.io/$REPO:$SAFE_BRANCH"
           fi
-          
-          echo "tags=$TAGS" >> $GITHUB_OUTPUT
+
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
       - name: Build and push controller image
         uses: docker/build-push-action@v7

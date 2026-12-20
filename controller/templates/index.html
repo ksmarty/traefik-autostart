@@ -474,12 +474,35 @@
           };
         },
 
+        // Mutating API calls may require CONTROLLER_TOKEN. The token is stored in
+        // localStorage and prompted for on 401, then the request is retried once.
+        async authPost(url) {
+          const send = (token) => fetch(url, {
+            method: 'POST',
+            headers: token ? { Authorization: 'Bearer ' + token } : {},
+          });
+          const token = localStorage.getItem('autostart_token') || '';
+          let res = await send(token);
+          if (res.status === 401) {
+            const entered = window.prompt('Controller token (CONTROLLER_TOKEN):', token);
+            if (!entered) return res;
+            localStorage.setItem('autostart_token', entered.trim());
+            res = await send(entered.trim());
+          }
+          if (!res.ok) {
+            let detail = res.statusText;
+            try { detail = (await res.json()).detail || detail; } catch {}
+            window.alert('Request failed: ' + detail);
+          }
+          return res;
+        },
+
         async startContainer(name) {
-          await fetch(`/containers/${encodeURIComponent(name)}/start`, { method: 'POST' });
+          await this.authPost(`/containers/${encodeURIComponent(name)}/start`);
         },
 
         async stopContainer(name) {
-          await fetch(`/containers/${encodeURIComponent(name)}/stop`, { method: 'POST' });
+          await this.authPost(`/containers/${encodeURIComponent(name)}/stop`);
         },
 
         // Stop all currently selected containers, then clear the selection.
@@ -491,7 +514,7 @@
 
         // Stop every running container that belongs to the given group.
         async stopGroup(group) {
-          await fetch(`/groups/${encodeURIComponent(group)}/stop`, { method: 'POST' });
+          await this.authPost(`/groups/${encodeURIComponent(group)}/stop`);
         },
 
         // Returns a human-readable relative time string.

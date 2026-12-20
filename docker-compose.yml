@@ -1,16 +1,9 @@
-version: "3.8"
-
-# For local development with controller image, use:
-#   controller:
-#     build:
-#       context: ./controller
-#       dockerfile: Dockerfile
-
-# For local development with plugin, uncomment these lines:
-#   volumes:
-#     - ./traefik-plugin:/plugins-local
-#   environment:
-#     - TRAEFIK_PLUGIN_LOCAL=/plugins-local
+# Local development example. Traefik loads the plugin from ./ (mounted under
+# /plugins-local) using traefik-config/static.toml. The controller image is
+# built from ./controller; the published image can be used instead.
+#
+#   docker compose up -d
+#   open http://sleepy.local (add `127.0.0.1 sleepy.local api.sleepy.local` to /etc/hosts)
 
 services:
   traefik:
@@ -30,16 +23,17 @@ services:
       - "8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - .:/plugins-local/src/github.com/ksmarty/traefik-autostart
+      - .:/plugins-local/src/github.com/ksmarty/traefik-autostart:ro
       - ./traefik-config:/etc/traefik/dynamic
       - ./traefik-config/static.toml:/etc/traefik/static.toml:ro
-    environment:
-      - TRAEFIK_PLUGIN_LOCAL=/plugins-local
     networks:
       - web
 
   controller:
-    image: ghcr.io/ksmarty/traefik-autostart:latest
+    build:
+      context: ./controller
+      dockerfile: Dockerfile
+    image: traefik-autostart-controller:dev
     container_name: controller
     ports:
       - "5000:5000"
@@ -47,6 +41,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TRAEFIK_API_URL=http://traefik:8080
+      # - CONTROLLER_TOKEN=change-me   # optional; also set `token` in the middleware config
+      # - STOP_ON_STARTUP=true         # optional; stop managed containers when controller starts
     networks:
       - web
     depends_on:

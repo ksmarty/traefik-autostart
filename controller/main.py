@@ -1,771 +1,976 @@
+"""Traefik Autostart controller.
+
+A small FastAPI service that starts Docker containers when the Traefik plugin
+reports a request for their host, and stops them again after inactivity.
+
+It talks directly to the Docker Engine API over the Unix socket and to Traefik's
+rawdata API over HTTP, so the Docker CLI is not required.
+"""
+
+from __future__ import annotations
+
 import asyncio
+import hmac
 import json
+import logging
 import os
-import shlex
-import subprocess
-import threading
-import time
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+import re
+from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
+log = logging.getLogger("autostart")
 
-TRAEFIK_API_URL = os.getenv("TRAEFIK_API_URL", "http://traefik:8080")
-DOCKER_SOCKET = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
-STATIC_DIR = os.path.join(os.path.dirname(__file__), "templates")
+TEMPLATES_DIR = Path(__file__).with_name("templates")
 
-print(f"Environment: TRAEFIK_API_URL={TRAEFIK_API_URL}, DOCKER_SOCKET={DOCKER_SOCKET}")
-print(f"Docker socket path: {DOCKER_SOCKET}")
-
-containers_state: dict[str, dict] = {}
-last_request_time: dict[str, datetime] = {}
-starting_containers: set[str] = set()
-container_start_times: dict[str, datetime] = {}
-
-# Pub-sub: each SSE connection gets its own queue; broadcast() fans out to all of them.
-# Using a single shared asyncio.Queue meant multiple connections competing for the same
-# events — each event only reached one client instead of all of them.
-subscribers: list[asyncio.Queue] = []
-events_history: list[dict] = []  # rolling buffer of recent events for new page loads
+INACTIVITY_INTERVAL = 30.0  # seconds between inactivity sweeps
+SYNC_INTERVAL = 10.0  # seconds between SSE container-list pushes
+HEALTH_POLL_INTERVAL = 0.5  # seconds between health checks while starting
+TRAEFIK_WAIT_INTERVAL = 0.5  # seconds between Traefik rawdata polls
+TRAEFIK_WAIT_TIMEOUT = 15.0  # seconds to wait for Traefik to register a backend
+DEFAULT_STOP_DELAY = 600.0  # seconds (10m)
+SSE_KEEPALIVE = 25.0  # seconds
+EVENT_HISTORY_SIZE = 100
+DOCKER_STOP_TIMEOUT = 10  # seconds before Docker sends SIGKILL
 
 
-async def broadcast(event: dict) -> None:
-    """Push an event to every connected SSE client and append it to the history buffer.
-
-    'sync' events are operational (periodic container-list pushes) and are never stored
-    in events_history — they are not log-worthy and would flood the 100-item buffer.
-    """
-    event.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
-    if event.get("type") != "sync":
-        events_history.append(event)
-        if len(events_history) > 100:
-            events_history.pop(0)
-    for q in subscribers:
-        await q.put(event)
+# ─── Settings ────────────────────────────────────────────────────────────────
 
 
-# ─── Container payload helpers ────────────────────────────────────────────────
-
-def _fetch_container_data(name: str, override_status: str | None = None) -> dict | None:
-    """Blocking. Inspect a single managed container and return the webui dict.
-
-    Uses `docker inspect` to obtain status and health in a single round-trip.
-    Returns None if the container is not found.
-
-    If override_status is given it takes priority. Otherwise, containers that are
-    in `starting_containers` report "starting" regardless of Docker status — this
-    prevents sync events from showing "running" before both Docker health AND
-    Traefik registration are confirmed, which would make the webui appear ahead
-    of the loading page.
-    """
-    c = manager._inspect(name)
-    if not c:
-        return None
-    state = c.get("State", {})
-    status = state.get("Status", "unknown")
-    health_info = state.get("Health", {})
-    health = health_info.get("Status", status) if health_info else status
-    labels = c.get("Config", {}).get("Labels", {}) or {}
-    last_req = last_request_time.get(name)
-    if override_status is not None:
-        effective_status = override_status
-    elif name in starting_containers:
-        effective_status = "starting"
-    else:
-        effective_status = status
-    return {
-        "name": c["Name"].lstrip("/"),
-        "short_id": c["Id"][:12],
-        "status": effective_status,
-        "health": health,
-        "stop_delay": labels.get("autostart.stop-delay", "not set"),
-        "last_request": last_req.isoformat() if last_req else None,
-        "service": labels.get("com.docker.compose.service", c["Name"].lstrip("/")),
-        "project": labels.get("com.docker.compose.project", ""),
-        "group": labels.get("autostart.group", ""),
-    }
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _fetch_all_containers_data() -> list[dict]:
-    """Blocking. List all managed containers and inspect each one for its full state.
-
-    Uses `docker ps -a` to enumerate containers, then `docker inspect` per container
-    to obtain Health status.
-    """
-    managed = manager.find_managed_containers()
-    result = []
-    for c in managed:
-        full = manager._inspect(c["name"])
-        if not full:
-            continue
-        state = full.get("State", {})
-        status = state.get("Status", "unknown")
-        health_info = state.get("Health", {})
-        health = health_info.get("Status", status) if health_info else status
-        labels = full.get("Config", {}).get("Labels", {}) or {}
-        last_req = last_request_time.get(c["name"])
-        effective_status = "starting" if c["name"] in starting_containers else status
-        result.append({
-            "name": c["name"],
-            "short_id": c["short_id"],
-            "status": effective_status,
-            "health": health,
-            "stop_delay": labels.get("autostart.stop-delay", "not set"),
-            "last_request": last_req.isoformat() if last_req else None,
-            "service": labels.get("com.docker.compose.service", c["name"]),
-            "project": labels.get("com.docker.compose.project", ""),
-            "group": labels.get("autostart.group", ""),
-        })
-    return result
-
-
-class ContainerManager:
-    def __init__(self):
-        self.lock = threading.Lock()
-
-    def _run(self, args: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(args, capture_output=True, text=True)
-
-    def _inspect(self, name: str) -> dict | None:
-        result = self._run(["docker", "inspect", name])
-        if result.returncode != 0:
-            return None
-        data = json.loads(result.stdout)
-        return data[0] if data else None
-
-    def find_container_by_host(self, host: str) -> Optional[dict]:
-        managed = self.find_managed_containers()
-
-        for c in managed:
-            for key, value in c["labels"].items():
-                if key.startswith("traefik.http.routers.") and key.endswith(".rule"):
-                    if f"Host(`{host}`)" in value:
-                        return c
-
-        try:
-            resp = httpx.get(f"{TRAEFIK_API_URL}/api/rawdata", timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-
-            for router_name, router_data in data.get("routers", {}).items():
-                rule = router_data.get("rule", "")
-                if f"Host(`{host}`)" not in rule:
-                    continue
-
-                service_name = router_data.get("service", "")
-
-                service_slug = service_name.rsplit("@", 1)[0] if "@" in service_name else service_name
-                router_slug = router_name.rsplit("@", 1)[0] if "@" in router_name else router_name
-
-                for c in managed:
-                    labels = c["labels"]
-                    if c["name"] in (service_slug, router_slug) or c["service_name"] in (service_slug, router_slug):
-                        return c
-                    if any(k.startswith(f"traefik.http.services.{service_slug}.") for k in labels):
-                        return c
-
-        except Exception as e:
-            print(f"Error querying Traefik API: {e}")
-
-        print(f"No container found for host={host}")
-        return None
-
-    def find_container_by_name(self, name: str) -> Optional[dict]:
-        c = self._inspect(name)
-        if not c:
-            return None
-        return {
-            "id": c["Id"],
-            "name": c["Name"].lstrip("/"),
-            "status": c["State"]["Status"],
-            "labels": c["Config"]["Labels"],
-            "short_id": c["Id"][:12],
-        }
-
-    def find_managed_containers(self) -> list[dict]:
-        containers = []
-        try:
-            result = self._run(["docker", "ps", "-a", "--format", "{{.Names}}"])
-            if result.returncode != 0:
-                return []
-            names = result.stdout.strip().split("\n") if result.stdout.strip() else []
-            for name in names:
-                if not name:
-                    continue
-                c = self._inspect(name)
-                if not c:
-                    continue
-                labels = c["Config"]["Labels"] or {}
-                if labels.get("autostart.enable") == "true" or labels.get("autostart.group"):
-                    containers.append({
-                        "id": c["Id"],
-                        "name": c["Name"].lstrip("/"),
-                        "status": c["State"]["Status"],
-                        "labels": labels,
-                        "short_id": c["Id"][:12],
-                        "service_name": labels.get("com.docker.compose.service", c["Name"].lstrip("/")),
-                        "project": labels.get("com.docker.compose.project", ""),
-                        "group": labels.get("autostart.group", ""),
-                    })
-        except Exception as e:
-            print(f"Error listing containers: {e}")
-        return containers
-
-    def start_container(self, container_name: str) -> bool:
-        try:
-            c = self._inspect(container_name)
-            if not c:
-                return False
-            if c["State"]["Status"] != "running":
-                self._run(["docker", "start", container_name])
-                self._wait_for_health(container_name)
-            return True
-        except Exception as e:
-            print(f"Error starting container: {e}")
-            return False
-
-    def stop_container(self, container_name: str) -> bool:
-        try:
-            c = self._inspect(container_name)
-            if not c:
-                return False
-            if c["State"]["Status"] == "running":
-                self._run(["docker", "stop", container_name])
-            return True
-        except Exception as e:
-            print(f"Error stopping container: {e}")
-            return False
-
-    def _wait_for_health(self, name: str, timeout: int = 60):
-        start = time.time()
-        while time.time() - start < timeout:
-            c = self._inspect(name)
-            if not c:
-                return
-            state = c.get("State", {})
-            health = state.get("Health", {})
-            if not health:
-                if state.get("Status") == "running":
-                    return
-            else:
-                status = health.get("Status")
-                if status in ("healthy", "unhealthy"):
-                    return
-            time.sleep(1)
-
-    def get_container_status(self, container_name: str) -> str:
-        c = self._inspect(container_name)
-        if not c:
-            return "unknown"
-        state = c.get("State", {})
-        health = state.get("Health", {})
-        if health:
-            return health.get("Status", "unknown")
-        return state.get("Status", "unknown")
-
-
-manager = ContainerManager()
-
-
-async def wait_for_traefik_backend(host: str, timeout: int = 15) -> bool:
-    """Poll Traefik's rawdata API until the service for `host` has at least one UP server.
-
-    This bridges the gap between Docker reporting a container as running/healthy and
-    Traefik actually registering the new backend in its load balancer pool.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            resp = httpx.get(f"{TRAEFIK_API_URL}/api/rawdata", timeout=5)
-            data = resp.json()
-            for router_data in data.get("routers", {}).values():
-                if f"Host(`{host}`)" not in router_data.get("rule", ""):
-                    continue
-                service_name = router_data.get("service", "")
-                services = data.get("services", {})
-                # Try both "name" and "name@docker" as Traefik may use either form
-                for key in (service_name, service_name + "@docker"):
-                    servers = services.get(key, {}).get("loadBalancer", {}).get("servers", [])
-                    if any(s.get("status") == "UP" for s in servers):
-                        return True
-        except Exception:
-            pass
-        await asyncio.sleep(0.5)
-    return False
-
-
-async def periodic_container_sync():
-    """Push the full managed container list to all SSE clients every 10 s.
-
-    This replaces frontend polling entirely: the webui receives fresh state on a
-    fixed cadence without making any HTTP requests. The Docker API calls are skipped
-    when no clients are connected.
-    """
-    while True:
-        await asyncio.sleep(10)
-        if not subscribers:
-            continue
-        try:
-            containers = await asyncio.to_thread(_fetch_all_containers_data)
-            await broadcast({"type": "sync", "containers": containers})
-        except Exception as e:
-            print(f"periodic_container_sync error: {e}")
-
-
-async def start_container_task(name: str, group: str, host: str):
-    """Start the targeted container and all co-group members concurrently.
-
-    Non-targeted group members are released from starting_containers and broadcast
-    as ready as soon as Docker reports them individually healthy — the webui immediately
-    shows each one as running without waiting for the rest of the group.
-
-    The targeted container stays in starting_containers until BOTH Docker reports it
-    healthy AND Traefik has registered its backend. This is what keeps /wake returning
-    202 (and the progress page open) until the redirect is actually safe.
-    """
-    to_start: list[str] = []
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
     try:
-        if group:
-            members = await asyncio.to_thread(_get_group_members, group)
-            to_start = [c["name"] for c in members]
-            if name not in to_start:
-                to_start.insert(0, name)
-        else:
-            to_start = [name]
+        return float(raw)
+    except ValueError:
+        log.warning("ignoring invalid %s=%r, using %s", name, raw, default)
+        return default
 
-        async def _start_one(n: str) -> bool:
-            """Start one container. For group members that are not the targeted container,
-            remove from starting_containers and broadcast ready as soon as this container
-            is healthy — independent of the rest of the group."""
-            result = await asyncio.to_thread(manager.start_container, n)
-            if n != name:
-                # Non-targeted group member: release immediately so the webui and sync
-                # events show it as running while the targeted container waits for Traefik.
-                starting_containers.discard(n)
-                state = await asyncio.to_thread(_fetch_container_data, n)
-                event_type = "ready" if result else "error"
-                msg = (f"Container started as part of group '{group}'"
-                       if result else f"Failed to start container in group '{group}'")
-                await broadcast({"type": event_type, "container": n, "message": msg, "state": state})
-            return result
 
-        results = await asyncio.gather(
-            *[_start_one(n) for n in to_start],
-            return_exceptions=True,
+@dataclass(frozen=True)
+class Settings:
+    traefik_url: str = "http://traefik:8080"
+    docker_socket: str = "/var/run/docker.sock"
+    token: str = ""
+    stop_on_startup: bool = False
+    start_timeout: float = 60.0
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            traefik_url=os.getenv("TRAEFIK_API_URL", cls.traefik_url).rstrip("/"),
+            docker_socket=os.getenv("DOCKER_SOCKET", cls.docker_socket),
+            token=os.getenv("CONTROLLER_TOKEN", cls.token),
+            stop_on_startup=_env_bool("STOP_ON_STARTUP", cls.stop_on_startup),
+            start_timeout=_env_float("START_TIMEOUT", cls.start_timeout),
         )
 
-        target_idx = to_start.index(name)
-        target_result = results[target_idx]
-        target_ok = not isinstance(target_result, Exception) and target_result is True
 
-        if target_ok:
-            # Now wait for Traefik to register the targeted backend — this gates /wake 200.
-            await wait_for_traefik_backend(host)
-            print(f"Container {name} ready for host {host}")
-            starting_containers.discard(name)
-            state = await asyncio.to_thread(_fetch_container_data, name)
-            await broadcast({
-                "type": "ready",
-                "container": name,
-                "message": f"Container started for host: {host}",
-                "state": state,
-            })
-        else:
-            print(f"Failed to start targeted container {name}")
-            starting_containers.discard(name)
-            state = await asyncio.to_thread(_fetch_container_data, name)
-            await broadcast({
-                "type": "error",
-                "container": name,
-                "message": f"Failed to start container for host: {host}",
-                "state": state,
-            })
-    except Exception as e:
-        print(f"start_container_task error: {e}")
-        starting_containers.discard(name)
-        state = await asyncio.to_thread(_fetch_container_data, name)
-        await broadcast({
-            "type": "error",
-            "container": name,
-            "message": f"Failed to start container for host: {host}",
-            "state": state,
-        })
-    finally:
-        # Safety net: ensure nothing stays stuck in starting_containers.
-        for n in to_start:
-            starting_containers.discard(n)
-        starting_containers.discard(name)
+# ─── Docker Engine client ────────────────────────────────────────────────────
 
 
-async def check_inactivity():
-    while True:
+class DockerError(RuntimeError):
+    """A Docker Engine API call failed."""
+
+
+def is_managed(labels: dict[str, str]) -> bool:
+    return labels.get("autostart.enable") == "true" or bool(labels.get("autostart.group"))
+
+
+@dataclass(frozen=True)
+class Container:
+    name: str
+    id: str
+    status: str  # Docker State.Status (running, exited, ...)
+    health: str  # Docker health status, or status when no healthcheck exists
+    labels: dict[str, str]
+
+    @property
+    def short_id(self) -> str:
+        return self.id[:12]
+
+    @property
+    def group(self) -> str:
+        return self.labels.get("autostart.group", "")
+
+    @property
+    def service(self) -> str:
+        return self.labels.get("com.docker.compose.service", self.name)
+
+    @property
+    def project(self) -> str:
+        return self.labels.get("com.docker.compose.project", "")
+
+    @property
+    def stop_delay(self) -> str:
+        return self.labels.get("autostart.stop-delay", "not set")
+
+
+def _parse_inspect(data: dict[str, Any]) -> Container:
+    state = data.get("State") or {}
+    status = state.get("Status") or "unknown"
+    health = (state.get("Health") or {}).get("Status") or status
+    return Container(
+        name=(data.get("Name") or "").lstrip("/"),
+        id=data.get("Id") or "",
+        status=status,
+        health=health,
+        labels=(data.get("Config") or {}).get("Labels") or {},
+    )
+
+
+class DockerClient:
+    """Async Docker Engine API client over the Unix socket."""
+
+    def __init__(self, socket_path: str, transport: httpx.AsyncBaseTransport | None = None):
+        if transport is None:
+            transport = httpx.AsyncHTTPTransport(uds=socket_path)
+        self._client = httpx.AsyncClient(
+            transport=transport,
+            base_url="http://docker",
+            timeout=httpx.Timeout(30.0, connect=5.0),
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         try:
-            managed = manager.find_managed_containers()
-            now = datetime.now(timezone.utc)
+            return await self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise DockerError(f"{method} {path}: {exc}") from exc
 
-            for container in managed:
-                name = container["name"]
-                labels = container["labels"]
-                group = labels.get("autostart.group", "")
+    async def inspect(self, name: str) -> Container | None:
+        resp = await self._request("GET", f"/containers/{quote(name, safe='')}/json")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            raise DockerError(f"inspect {name}: HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            return _parse_inspect(resp.json())
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DockerError(f"inspect {name}: invalid response: {exc}") from exc
 
-                stop_delay_str = labels.get("autostart.stop-delay", "10m")
+    async def list_managed(self) -> list[Container]:
+        """Return every managed container, with health resolved via inspect."""
+        resp = await self._request("GET", "/containers/json", params={"all": "1"})
+        if resp.status_code >= 400:
+            raise DockerError(f"list containers: HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            items = resp.json()
+        except ValueError as exc:
+            raise DockerError(f"list containers: invalid response: {exc}") from exc
+
+        names = []
+        for item in items:
+            labels = item.get("Labels") or {}
+            if not is_managed(labels):
+                continue
+            item_names = item.get("Names") or []
+            if item_names:
+                names.append(item_names[0].lstrip("/"))
+
+        results = await asyncio.gather(
+            *(self.inspect(name) for name in names), return_exceptions=True
+        )
+        containers: list[Container] = []
+        for name, result in zip(names, results):
+            if isinstance(result, Container):
+                containers.append(result)
+            elif isinstance(result, Exception):
+                # The container may have been removed since the list call.
+                log.warning("cannot inspect managed container %s: %s", name, result)
+        return containers
+
+    async def start(self, name: str) -> None:
+        resp = await self._request("POST", f"/containers/{quote(name, safe='')}/start")
+        # 204 = started, 304 = already running.
+        if resp.status_code not in (204, 304):
+            raise DockerError(f"start {name}: HTTP {resp.status_code}: {resp.text[:200]}")
+
+    async def stop(self, name: str) -> None:
+        resp = await self._request(
+            "POST",
+            f"/containers/{quote(name, safe='')}/stop",
+            params={"t": DOCKER_STOP_TIMEOUT},
+        )
+        # 204 = stopped, 304 = already stopped.
+        if resp.status_code not in (204, 304):
+            raise DockerError(f"stop {name}: HTTP {resp.status_code}: {resp.text[:200]}")
+
+
+# ─── Traefik client ──────────────────────────────────────────────────────────
+
+
+class TraefikClient:
+    """Async Traefik API client."""
+
+    def __init__(
+        self,
+        base_url: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        self.base_url = base_url
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            transport=transport,
+            timeout=httpx.Timeout(10.0, connect=3.0),
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def rawdata(self) -> dict[str, Any]:
+        resp = await self._client.get("/api/rawdata")
+        resp.raise_for_status()
+        return resp.json()
+
+
+_HOST_CALL_RE = re.compile(r"Host\(([^)]*)\)")
+_HOST_TOKEN_RE = re.compile(r"[`\"]([^`\"]+)[`\"]")
+
+
+def rule_hosts(rule: str) -> set[str]:
+    """Extract lowercase hostnames from a Traefik Host(...) router rule."""
+    hosts: set[str] = set()
+    for args in _HOST_CALL_RE.findall(rule or ""):
+        for host in _HOST_TOKEN_RE.findall(args):
+            host = host.strip().lower()
+            if host:
+                hosts.add(host)
+    return hosts
+
+
+def _slug(name: str) -> str:
+    return name.rsplit("@", 1)[0] if "@" in name else name
+
+
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$")
+_DURATION_MULTIPLIERS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def parse_duration(value: str | None, default: float = DEFAULT_STOP_DELAY) -> float:
+    """Parse labels like '30s', '5m', '2h', '1d' (or bare seconds) into seconds."""
+    if not value:
+        return default
+    match = _DURATION_RE.match(value.lower())
+    if not match:
+        log.warning("invalid duration %r, using %ss", value, default)
+        return default
+    seconds = float(match.group(1)) * _DURATION_MULTIPLIERS[match.group(2)]
+    return seconds if seconds > 0 else default
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ─── Controller ──────────────────────────────────────────────────────────────
+
+
+class Controller:
+    def __init__(self, docker: Any, traefik: Any, settings: Settings):
+        self.docker = docker
+        self.traefik = traefik
+        self.settings = settings
+
+        self.starting: set[str] = set()  # containers currently being started
+        self.start_times: dict[str, datetime] = {}
+        self.last_request: dict[str, datetime] = {}
+        self.tasks: dict[str, asyncio.Task] = {}  # key -> activation task
+
+        self.subscribers: set[asyncio.Queue] = set()
+        self.history: deque[dict] = deque(maxlen=EVENT_HISTORY_SIZE)
+        self._index_html = (TEMPLATES_DIR / "index.html").read_text()
+
+    # ── events ───────────────────────────────────────────────────────────────
+
+    async def broadcast(self, event: dict) -> None:
+        """Send an event to every SSE client and keep recent ones for new pages."""
+        event.setdefault("timestamp", _utcnow().isoformat())
+        if event.get("type") != "sync":
+            self.history.append(event)
+        for queue in tuple(self.subscribers):
+            queue.put_nowait(event)
+
+    async def event_generator(self):
+        queue: asyncio.Queue = asyncio.Queue()
+        self.subscribers.add(queue)
+        try:
+            yield json.dumps({"type": "ping"})
+            while True:
                 try:
-                    stop_delay = timedelta(seconds=parse_duration(stop_delay_str))
-                except:
-                    stop_delay = timedelta(minutes=10)
+                    event = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE)
+                except asyncio.TimeoutError:
+                    yield json.dumps({"type": "ping"})
+                    continue
+                yield json.dumps(event)
+        finally:
+            self.subscribers.discard(queue)
 
-                last_time = last_request_time.get(name)
-                if last_time and (now - last_time) >= stop_delay:
-                    if container["status"] == "running":
-                        await asyncio.to_thread(manager.stop_container, name)
-                        state = await asyncio.to_thread(_fetch_container_data, name)
-                        await broadcast({
-                            "type": "auto_stop",
-                            "container": name,
-                            "message": f"Stopped due to inactivity ({stop_delay_str} timeout)",
-                            "state": state,
-                        })
-                        print(f"Auto-stopped {name} due to inactivity")
+    def index_html(self) -> str:
+        return self._index_html
 
-                        if group:
-                            for other in managed:
-                                if other["group"] == group and other["name"] != name and other["status"] == "running":
-                                    await asyncio.to_thread(manager.stop_container, other["name"])
-                                    other_state = await asyncio.to_thread(_fetch_container_data, other["name"])
-                                    await broadcast({
-                                        "type": "auto_stop",
-                                        "container": other["name"],
-                                        "message": f"Stopped group {group} due to inactivity",
-                                        "state": other_state,
-                                    })
+    # ── views ────────────────────────────────────────────────────────────────
 
-            await asyncio.sleep(30)
-        except Exception as e:
-            print(f"Error in inactivity check: {e}")
-            await asyncio.sleep(30)
+    def view(self, container: Container) -> dict[str, Any]:
+        if container.name in self.starting:
+            status = "starting"
+        else:
+            status = container.status
+        last = self.last_request.get(container.name)
+        return {
+            "name": container.name,
+            "short_id": container.short_id,
+            "status": status,
+            "health": container.health,
+            "stop_delay": container.stop_delay,
+            "last_request": last.isoformat() if last else None,
+            "service": container.service,
+            "project": container.project,
+            "group": container.group,
+        }
 
+    async def list_views(self) -> list[dict[str, Any]]:
+        containers = await self.docker.list_managed()
+        return [self.view(c) for c in containers]
 
-def parse_duration(s: str) -> float:
-    s = s.strip().lower()
-    if s.endswith("s"):
-        return float(s[:-1])
-    elif s.endswith("m"):
-        return float(s[:-1]) * 60
-    elif s.endswith("h"):
-        return float(s[:-1]) * 3600
-    return float(s)
+    async def require_managed(self, name: str) -> Container:
+        container = await self.docker.inspect(name)
+        if container is None or not is_managed(container.labels):
+            raise HTTPException(status_code=404, detail=f"Managed container not found: {name}")
+        return container
 
+    def group_status(self, members: list[Container]) -> list[dict[str, str]]:
+        result = []
+        for c in members:
+            if c.name in self.starting:
+                status = "starting"
+            elif c.status == "running":
+                status = "ready"
+            else:
+                status = c.status
+            result.append({"name": c.name, "status": status})
+        return result
 
-async def event_generator():
-    q: asyncio.Queue = asyncio.Queue()
-    subscribers.append(q)
-    try:
-        # Immediate ping confirms the connection to the browser.
-        yield json.dumps({"type": "ping"})
+    # ── container discovery ──────────────────────────────────────────────────
+
+    async def find_container_by_host(
+        self, host: str
+    ) -> tuple[Container | None, list[Container]]:
+        """Resolve a Host header to a managed container.
+
+        First matches explicit router rules in container labels, then falls back
+        to Traefik's runtime router -> service mapping.
+        """
+        host = host.strip().lower()
+        managed = await self.docker.list_managed()
+
+        for c in managed:
+            for key, value in c.labels.items():
+                if (
+                    key.startswith("traefik.http.routers.")
+                    and key.endswith(".rule")
+                    and host in rule_hosts(value)
+                ):
+                    return c, managed
+
+        try:
+            data = await self.traefik.rawdata()
+        except Exception as exc:
+            log.warning("Traefik API query failed: %s", exc)
+            return None, managed
+
+        routers = data.get("routers") or {}
+        services = data.get("services") or {}
+        for router_name, router in routers.items():
+            if host not in rule_hosts(router.get("rule", "")):
+                continue
+            service_slug = _slug(router.get("service", ""))
+            router_slug = _slug(router_name)
+            slugs = {s for s in (service_slug, router_slug) if s}
+
+            # Prefer an explicit traefik.http.services.<slug>.* label.
+            for c in managed:
+                if any(
+                    key.startswith(f"traefik.http.services.{slug}.")
+                    for slug in slugs
+                    for key in c.labels
+                ):
+                    return c, managed
+            # Fall back to container / compose service name matching the slug.
+            for c in managed:
+                if c.name in slugs or c.service in slugs:
+                    return c, managed
+
+        log.info("no managed container found for host=%s", host)
+        return None, managed
+
+    # ── starting / stopping ──────────────────────────────────────────────────
+
+    async def wait_healthy(self, name: str, timeout: float | None = None) -> bool:
+        """Wait until the container is running and past its healthcheck start period."""
+        timeout = self.settings.start_timeout if timeout is None else timeout
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            container = await self.docker.inspect(name)
+            if container is None:
+                return False
+            if container.status == "running" and container.health != "starting":
+                return True
+            if container.status in ("exited", "dead"):
+                return False
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(HEALTH_POLL_INTERVAL)
+
+    async def wait_for_traefik_backend(self, host: str) -> bool:
+        """Wait until Traefik reports at least one UP server for host's router."""
+        deadline = asyncio.get_running_loop().time() + TRAEFIK_WAIT_TIMEOUT
+        host = host.lower()
         while True:
             try:
-                event = await asyncio.wait_for(q.get(), timeout=25)
-            except asyncio.TimeoutError:
-                # Keepalive: prevents proxies from closing idle SSE connections.
-                yield json.dumps({"type": "ping"})
-                continue
-            yield json.dumps(event)
-    finally:
-        # Clean up when the client disconnects.
-        subscribers.remove(q)
+                data = await self.traefik.rawdata()
+            except Exception as exc:
+                log.debug("Traefik rawdata poll failed: %s", exc)
+                data = None
+            if data:
+                services = data.get("services") or {}
+                for router in (data.get("routers") or {}).values():
+                    if host not in rule_hosts(router.get("rule", "")):
+                        continue
+                    service_name = router.get("service", "")
+                    for key in (service_name, f"{service_name}@docker"):
+                        servers = (
+                            (services.get(key) or {}).get("loadBalancer") or {}
+                        ).get("servers") or []
+                        if any(s.get("status") == "UP" for s in servers):
+                            return True
+            if asyncio.get_running_loop().time() >= deadline:
+                log.warning("Traefik did not register a backend for %s in time", host)
+                return False
+            await asyncio.sleep(TRAEFIK_WAIT_INTERVAL)
 
+    def _spawn_activation(
+        self,
+        key: str,
+        target: Container | None,
+        host: str,
+        to_start: list[Container],
+    ) -> None:
+        now = _utcnow()
+        for c in to_start:
+            self.starting.add(c.name)
+            self.start_times[c.name] = now
 
-def stop_all_managed_containers():
-    try:
-        managed = manager.find_managed_containers()
-        stopped = []
-        for container in managed:
-            if container["status"] == "running":
-                name = container["name"]
-                success = manager.stop_container(name)
-                if success:
-                    stopped.append(name)
-                    print(f"Stopped container on startup: {name}")
-        if stopped:
-            print(f"Startup: Stopped {len(stopped)} container(s): {', '.join(stopped)}")
+        task = asyncio.create_task(self._activate(key, target, host, to_start))
+        self.tasks[key] = task
+
+        def _cleanup(done: asyncio.Task, k: str = key) -> None:
+            if self.tasks.get(k) is done:
+                self.tasks.pop(k, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _activate(
+        self,
+        key: str,
+        target: Container | None,
+        host: str,
+        to_start: list[Container],
+    ) -> None:
+        target_name = target.name if target else None
+
+        async def start_one(c: Container) -> bool:
+            is_target = c.name == target_name
+            try:
+                await self.docker.start(c.name)
+                healthy = await self.wait_healthy(c.name)
+                if not healthy:
+                    raise DockerError(f"container {c.name} did not become healthy in time")
+                if is_target:
+                    await self.wait_for_traefik_backend(host)
+                self.starting.discard(c.name)
+                updated = None
+                try:
+                    updated = await self.docker.inspect(c.name)
+                except Exception as exc:
+                    log.warning("inspect after start failed for %s: %s", c.name, exc)
+                await self.broadcast(
+                    {
+                        "type": "ready",
+                        "container": c.name,
+                        "message": (
+                            f"Container started for host: {host}"
+                            if is_target
+                            else f"Container started as part of group '{c.group}'"
+                        ),
+                        "state": self.view(updated) if updated else None,
+                    }
+                )
+                return True
+            except Exception as exc:
+                log.warning("failed to start %s: %s", c.name, exc)
+                self.starting.discard(c.name)
+                updated = None
+                try:
+                    updated = await self.docker.inspect(c.name)
+                except Exception:
+                    pass
+                await self.broadcast(
+                    {
+                        "type": "error",
+                        "container": c.name,
+                        "message": (
+                            f"Failed to start container for host: {host}"
+                            if is_target
+                            else f"Failed to start container in group '{c.group}'"
+                        ),
+                        "state": self.view(updated) if updated else None,
+                    }
+                )
+                return False
+            finally:
+                self.starting.discard(c.name)
+
+        try:
+            results = await asyncio.gather(
+                *(start_one(c) for c in to_start), return_exceptions=True
+            )
+            failed = [c.name for c, r in zip(to_start, results) if r is not True]
+            if failed:
+                log.warning("failed to start containers for %s: %s", key, ", ".join(failed))
+        finally:
+            for c in to_start:
+                self.starting.discard(c.name)
+                self.start_times.pop(c.name, None)
+
+    async def wake(self, host: str) -> tuple[int, dict[str, Any]]:
+        """Ensure the container(s) serving host are awake. Returns (HTTP status, body)."""
+        container, managed = await self.find_container_by_host(host)
+        if container is None:
+            raise HTTPException(status_code=404, detail=f"No container found for host: {host}")
+
+        now = _utcnow()
+        if container.group:
+            members = [c for c in managed if c.group == container.group]
+            if container not in members:
+                members.append(container)
+            key = f"group:{container.group}"
         else:
-            print("Startup: No managed containers were running")
-    except Exception as e:
-        print(f"Error stopping containers on startup: {e}")
+            members = [container]
+            key = container.name
+
+        # Every request for any member keeps the whole group's inactivity timer alive.
+        for c in members:
+            self.last_request[c.name] = now
+
+        all_ready = all(c.status == "running" and c.name not in self.starting for c in members)
+        if all_ready and key not in self.tasks:
+            group_payload = (
+                [{"name": c.name, "status": "ready"} for c in members]
+                if container.group
+                else []
+            )
+            return 200, {
+                "status": "ok",
+                "container": container.name,
+                "group": group_payload,
+            }
+
+        if key not in self.tasks:
+            to_start = [c for c in members if c.status != "running"]
+            if not to_start:
+                return 200, {
+                    "status": "ok",
+                    "container": container.name,
+                    "group": self.group_status(members) if container.group else [],
+                }
+            # If the target is already running but a group sibling isn't, nothing to
+            # wait on for Traefik; still start the missing members.
+            target = container if any(c.name == container.name for c in to_start) else None
+            self._spawn_activation(key, target, host, to_start)
+            for c in to_start:
+                await self.broadcast(
+                    {
+                        "type": "starting",
+                        "container": c.name,
+                        "message": (
+                            f"Starting container for host: {host}"
+                            if c.name == container.name
+                            else f"Starting container as part of group '{container.group}'"
+                        ),
+                        "state": self.view(c),
+                    }
+                )
+
+        start_time = self.start_times.get(container.name, now)
+        elapsed = max(0, int((now - start_time).total_seconds()))
+        return 202, {
+            "status": "starting",
+            "container": container.name,
+            "group_name": container.group,
+            "elapsed": elapsed,
+            "group": self.group_status(members),
+        }
+
+    # ── manual operations ────────────────────────────────────────────────────
+
+    async def manual_start(self, name: str) -> None:
+        container = await self.require_managed(name)
+        if container.status == "running" and container.name not in self.starting:
+            self.last_request[container.name] = _utcnow()
+            return
+
+        now = _utcnow()
+        self.last_request[container.name] = now
+        self.starting.add(container.name)
+        self.start_times[container.name] = now
+        await self.broadcast(
+            {
+                "type": "starting",
+                "container": container.name,
+                "message": "Container manually starting",
+                "state": self.view(container),
+            }
+        )
+        try:
+            await self.docker.start(container.name)
+            healthy = await self.wait_healthy(container.name)
+        except Exception as exc:
+            log.warning("manual start of %s failed: %s", name, exc)
+            healthy = False
+        finally:
+            self.starting.discard(container.name)
+            self.start_times.pop(container.name, None)
+
+        updated = None
+        try:
+            updated = await self.docker.inspect(container.name)
+        except Exception:
+            pass
+        if not healthy:
+            await self.broadcast(
+                {
+                    "type": "error",
+                    "container": container.name,
+                    "message": f"Failed to start container: {name}",
+                    "state": self.view(updated) if updated else None,
+                }
+            )
+            raise HTTPException(status_code=500, detail=f"Failed to start container: {name}")
+
+        await self.broadcast(
+            {
+                "type": "manual_start",
+                "container": container.name,
+                "message": "Container manually started",
+                "state": self.view(updated) if updated else None,
+            }
+        )
+
+    async def manual_stop(self, name: str) -> None:
+        container = await self.require_managed(name)
+        if container.status == "running":
+            try:
+                await self.docker.stop(container.name)
+            except Exception as exc:
+                log.warning("manual stop of %s failed: %s", name, exc)
+                raise HTTPException(status_code=500, detail=f"Failed to stop container: {name}")
+        self.last_request.pop(container.name, None)
+        updated = None
+        try:
+            updated = await self.docker.inspect(container.name)
+        except Exception:
+            pass
+        await self.broadcast(
+            {
+                "type": "manual_stop",
+                "container": container.name,
+                "message": "Container manually stopped",
+                "state": self.view(updated) if updated else None,
+            }
+        )
+
+    async def stop_group(self, group: str, *, broadcast: bool = True) -> list[str]:
+        managed = await self.docker.list_managed()
+        running = [c for c in managed if c.group == group and c.status == "running"]
+        stopped: list[str] = []
+        errors: list[str] = []
+
+        async def stop_one(c: Container) -> None:
+            try:
+                await self.docker.stop(c.name)
+            except Exception as exc:
+                log.warning("failed to stop %s: %s", c.name, exc)
+                errors.append(c.name)
+                return
+            self.last_request.pop(c.name, None)
+            stopped.append(c.name)
+            if broadcast:
+                updated = None
+                try:
+                    updated = await self.docker.inspect(c.name)
+                except Exception:
+                    pass
+                await self.broadcast(
+                    {
+                        "type": "manual_stop",
+                        "container": c.name,
+                        "message": f"Stopped as part of group '{group}'",
+                        "state": self.view(updated) if updated else None,
+                    }
+                )
+
+        await asyncio.gather(*(stop_one(c) for c in running))
+        if errors:
+            raise HTTPException(
+                status_code=500, detail=f"Failed to stop: {', '.join(sorted(errors))}"
+            )
+        return stopped
+
+    # ── background loops ─────────────────────────────────────────────────────
+
+    async def check_inactivity(self) -> None:
+        """Stop containers (and their groups) that have been idle past stop-delay."""
+        managed = await self.docker.list_managed()
+        now = _utcnow()
+
+        units: dict[str, list[Container]] = {}
+        for c in managed:
+            key = f"group:{c.group}" if c.group else f"container:{c.name}"
+            units.setdefault(key, []).append(c)
+
+        for members in units.values():
+            if any(c.name in self.starting for c in members):
+                continue
+            times = [self.last_request[c.name] for c in members if c.name in self.last_request]
+            if not times:
+                continue
+            last = max(times)
+            delay = min(parse_duration(c.labels.get("autostart.stop-delay")) for c in members)
+            if now - last < timedelta(seconds=delay):
+                continue
+
+            running = [c for c in members if c.status == "running"]
+            if not running:
+                continue
+
+            for c in running:
+                try:
+                    await self.docker.stop(c.name)
+                except Exception as exc:
+                    log.warning("failed to auto-stop %s: %s", c.name, exc)
+                    continue
+                self.last_request.pop(c.name, None)
+                log.info("auto-stopped %s due to inactivity", c.name)
+                updated = None
+                try:
+                    updated = await self.docker.inspect(c.name)
+                except Exception:
+                    pass
+                label = c.stop_delay
+                await self.broadcast(
+                    {
+                        "type": "auto_stop",
+                        "container": c.name,
+                        "message": (
+                            f"Stopped due to inactivity ({label} timeout)"
+                            if label != "not set"
+                            else "Stopped due to inactivity"
+                        ),
+                        "state": self.view(updated) if updated else None,
+                    }
+                )
+
+    async def stop_all_managed(self) -> None:
+        """Stop every running managed container (used when STOP_ON_STARTUP=true)."""
+        managed = await self.docker.list_managed()
+        running = [c for c in managed if c.status == "running"]
+        if not running:
+            log.info("startup: no managed containers were running")
+            return
+        for c in running:
+            try:
+                await self.docker.stop(c.name)
+                log.info("startup: stopped %s", c.name)
+            except Exception as exc:
+                log.warning("startup: failed to stop %s: %s", c.name, exc)
+
+    async def inactivity_loop(self) -> None:
+        while True:
+            await asyncio.sleep(INACTIVITY_INTERVAL)
+            try:
+                await self.check_inactivity()
+            except Exception:
+                log.exception("inactivity check failed")
+
+    async def sync_loop(self) -> None:
+        while True:
+            await asyncio.sleep(SYNC_INTERVAL)
+            if not self.subscribers:
+                continue
+            try:
+                await self.broadcast({"type": "sync", "containers": await self.list_views()})
+            except Exception as exc:
+                log.warning("periodic container sync failed: %s", exc)
+
+
+# ─── FastAPI app ─────────────────────────────────────────────────────────────
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Stop managed containers in the background so the server becomes available immediately.
-    # Without this, FastAPI blocks all requests until every container has been stopped.
-    asyncio.create_task(asyncio.to_thread(stop_all_managed_containers))
-    asyncio.create_task(check_inactivity())
-    asyncio.create_task(periodic_container_sync())
-    yield
-
-
-app = FastAPI(title="Traefik Autostart Controller", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-def _get_group_members(group: str) -> list[dict]:
-    """Blocking. Return all managed containers that belong to the given group."""
-    if not group:
-        return []
-    return [c for c in manager.find_managed_containers()
-            if c["labels"].get("autostart.group") == group]
-
-
-def _build_group_status(members: list[dict]) -> list[dict]:
-    """Build the per-container status list embedded in /wake 202 responses."""
-    result = []
-    for c in members:
-        if c["status"] == "running" and c["name"] not in starting_containers:
-            st = "ready"
-        elif c["name"] in starting_containers:
-            st = "starting"
-        else:
-            st = c["status"]
-        result.append({"name": c["name"], "status": st})
-    return result
-
-
-@app.post("/wake")
-async def wake(request: Request):
+    controller: Controller = app.state.controller
+    tasks = [
+        asyncio.create_task(controller.inactivity_loop()),
+        asyncio.create_task(controller.sync_loop()),
+    ]
+    if controller.settings.stop_on_startup:
+        tasks.append(asyncio.create_task(controller.stop_all_managed()))
     try:
-        body = await request.json()
-        host = body.get("host")
-    except:
-        raise HTTPException(status_code=400, detail="Invalid JSON")
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        activation_tasks = list(controller.tasks.values())
+        for task in activation_tasks:
+            task.cancel()
+        if activation_tasks:
+            await asyncio.gather(*activation_tasks, return_exceptions=True)
+        await controller.docker.aclose()
+        await controller.traefik.aclose()
 
-    if not host:
-        raise HTTPException(status_code=400, detail="Missing host")
 
-    container = manager.find_container_by_host(host)
-    if not container:
-        raise HTTPException(status_code=404, detail=f"No container found for host: {host}")
-
-    name = container["name"]
-    labels = container["labels"]
-    group = labels.get("autostart.group", "")
-
-    now = datetime.now(timezone.utc)
-    last_request_time[name] = now
-
-    # ── Fast path: targeted container is running ──────────────────────────────
-    if container["status"] == "running" and name not in starting_containers:
-        if group:
-            members = await asyncio.to_thread(_get_group_members, group)
-            all_ready = all(
-                c["status"] == "running" and c["name"] not in starting_containers
-                for c in members
-            )
-            if not all_ready:
-                # Some group members are still starting — keep the progress page alive.
-                start_time = container_start_times.get(name, now)
-                elapsed = int((now - start_time).total_seconds())
-                return JSONResponse(status_code=202, content={
-                    "status": "starting",
-                    "container": name,
-                    "group_name": group,
-                    "elapsed": elapsed,
-                    "group": _build_group_status(members),
-                })
-            # Every member is running — return 200 and include the final group state
-            # so the middleware can flash the all-green list before redirecting.
-            group_status = [{"name": c["name"], "status": "ready"} for c in members]
-            return JSONResponse(content={"status": "ok", "container": name, "group": group_status})
-
-        return JSONResponse(content={"status": "ok", "container": name, "group": []})
-
-    # ── Slow path: start containers ───────────────────────────────────────────
-    # Only the first concurrent /wake call for this container fires the task;
-    # subsequent calls fall through to the 202 response below.
-    group_members_pre: list[dict] = []
-    if name not in starting_containers:
-        starting_containers.add(name)
-        container_start_times[name] = now
-
-        # Pre-add every non-running group member to starting_containers immediately
-        # so that sync events and subsequent /wake group-status checks all report
-        # "starting" for the whole group from the very first response.
-        if group:
-            group_members_pre = await asyncio.to_thread(_get_group_members, group)
-            for c in group_members_pre:
-                if c["name"] != name and c["status"] != "running":
-                    starting_containers.add(c["name"])
-
-        asyncio.create_task(start_container_task(name, group, host))
-
-        # Broadcast a "starting" event for every group member that just entered
-        # the starting state so the webui immediately reflects the change.
-        for c in group_members_pre:
-            if c["name"] != name and c["name"] in starting_containers:
-                m_state = await asyncio.to_thread(_fetch_container_data, c["name"])
-                await broadcast({
-                    "type": "starting",
-                    "container": c["name"],
-                    "message": f"Starting container as part of group '{group}'",
-                    "state": m_state,
-                })
-
-        state = await asyncio.to_thread(_fetch_container_data, name)
-        await broadcast({
-            "type": "starting",
-            "container": name,
-            "message": f"Starting container for host: {host}",
-            "state": state,
-        })
-
-    # Build group status for the 202 response.
-    # Re-use the pre-fetched member list (first request) or fetch it now (concurrent request).
-    if group:
-        members = group_members_pre or await asyncio.to_thread(_get_group_members, group)
-        group_status = _build_group_status(members)
+async def require_token(request: Request) -> None:
+    """Enforce CONTROLLER_TOKEN on state-changing endpoints when configured."""
+    expected = request.app.state.controller.settings.token
+    if not expected:
+        return
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
     else:
-        group_status = []
-
-    start_time = container_start_times.get(name, now)
-    elapsed = int((now - start_time).total_seconds())
-
-    return JSONResponse(status_code=202, content={
-        "status": "starting",
-        "container": name,
-        "group_name": group,
-        "elapsed": elapsed,
-        "group": group_status,
-    })
+        token = request.headers.get("x-controller-token", "")
+    if not hmac.compare_digest(token, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
-@app.get("/containers")
-async def list_containers():
-    return await asyncio.to_thread(_fetch_all_containers_data)
+def create_app(
+    settings: Settings | None = None,
+    docker: Any | None = None,
+    traefik: Any | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    docker = docker or DockerClient(settings.docker_socket)
+    traefik = traefik or TraefikClient(settings.traefik_url)
+    controller = Controller(docker, traefik, settings)
 
+    app = FastAPI(title="Traefik Autostart Controller", lifespan=lifespan)
+    app.state.controller = controller
 
-@app.get("/containers/{name}")
-async def get_container(name: str):
-    """Return the current state of a single managed container."""
-    data = await asyncio.to_thread(_fetch_container_data, name)
-    if not data:
-        raise HTTPException(status_code=404, detail="Container not found")
-    return data
+    @app.post("/wake")
+    async def wake(request: Request, _: None = Depends(require_token)):
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON")
+        host = body.get("host") if isinstance(body, dict) else None
+        if not isinstance(host, str) or not host.strip():
+            raise HTTPException(status_code=400, detail="Missing host")
+        status, payload = await controller.wake(host.strip())
+        return JSONResponse(status_code=status, content=payload)
 
+    @app.get("/containers")
+    async def list_containers():
+        return await controller.list_views()
 
-@app.post("/containers/{name}/start")
-async def start_container(name: str):
-    success = await asyncio.to_thread(manager.start_container, name)
-    if success:
-        last_request_time[name] = datetime.now(timezone.utc)
-        state = await asyncio.to_thread(_fetch_container_data, name)
-        await broadcast({
-            "type": "manual_start",
-            "container": name,
-            "message": "Container manually started",
-            "state": state,
-        })
+    @app.get("/containers/{name}")
+    async def get_container(name: str):
+        return controller.view(await controller.require_managed(name))
+
+    @app.post("/containers/{name}/start")
+    async def start_container(name: str, _: None = Depends(require_token)):
+        await controller.manual_start(name)
         return {"status": "ok"}
-    raise HTTPException(status_code=500, detail="Failed to start container")
 
-
-@app.post("/containers/{name}/stop")
-async def stop_container(name: str):
-    success = await asyncio.to_thread(manager.stop_container, name)
-    if success:
-        state = await asyncio.to_thread(_fetch_container_data, name)
-        await broadcast({
-            "type": "manual_stop",
-            "container": name,
-            "message": "Container manually stopped",
-            "state": state,
-        })
+    @app.post("/containers/{name}/stop")
+    async def stop_container(name: str, _: None = Depends(require_token)):
+        await controller.manual_stop(name)
         return {"status": "ok"}
-    raise HTTPException(status_code=500, detail="Failed to stop container")
 
+    @app.post("/groups/{name}/stop")
+    async def stop_group(name: str, _: None = Depends(require_token)):
+        stopped = await controller.stop_group(name)
+        return {"status": "ok", "stopped": stopped}
 
-@app.post("/groups/{name}/stop")
-async def stop_group(name: str):
-    """Stop every running container that belongs to the named group."""
-    containers = manager.find_managed_containers()
-    stopped = []
-    errors = []
-    for c in containers:
-        if c["group"] != name:
-            continue
-        if c["status"] != "running":
-            continue
-        success = await asyncio.to_thread(manager.stop_container, c["name"])
-        if success:
-            stopped.append(c["name"])
-            state = await asyncio.to_thread(_fetch_container_data, c["name"])
-            await broadcast({
-                "type": "manual_stop",
-                "container": c["name"],
-                "message": f"Stopped as part of group '{name}'",
-                "state": state,
-            })
-        else:
-            errors.append(c["name"])
-    if errors:
-        raise HTTPException(status_code=500, detail=f"Failed to stop: {', '.join(errors)}")
-    return {"status": "ok", "stopped": stopped}
+    @app.get("/events/history")
+    async def get_events_history():
+        return list(controller.history)
 
+    @app.get("/events")
+    async def events():
+        return EventSourceResponse(controller.event_generator())
 
-@app.get("/events/history")
-async def get_events_history():
-    """Return the most recent events for pre-populating the webui event log."""
-    return events_history
-
-
-@app.get("/events")
-async def events():
-    return EventSourceResponse(event_generator())
-
-
-@app.get("/debug/traefik-test")
-async def traefik_test():
-    """Test connectivity to the Traefik API."""
-    try:
-        resp = httpx.get(f"{TRAEFIK_API_URL}/api/rawdata", timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        routers = list(data.get("routers", {}).keys())
-        services = list(data.get("services", {}).keys())
+    @app.get("/debug/traefik-test")
+    async def traefik_test():
+        """Test connectivity to the Traefik API."""
+        try:
+            data = await controller.traefik.rawdata()
+        except Exception as exc:
+            return {
+                "status": "error",
+                "traefik_url": settings.traefik_url,
+                "error": str(exc),
+            }
+        routers = list((data.get("routers") or {}).keys())
+        services = list((data.get("services") or {}).keys())
         return {
             "status": "ok",
-            "traefik_url": TRAEFIK_API_URL,
+            "traefik_url": settings.traefik_url,
             "routers_count": len(routers),
             "services_count": len(services),
             "sample_routers": routers[:5],
             "sample_services": services[:5],
         }
-    except Exception as e:
-        return {"status": "error", "traefik_url": TRAEFIK_API_URL, "error": str(e)}
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index():
+        return controller.index_html()
+
+    return app
 
 
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
-
-
-@app.get("/", response_class=HTMLResponse)
-async def index():
-    with open(os.path.join(STATIC_DIR, "index.html"), "r") as f:
-        return f.read()
+app = create_app()
 
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=5000)

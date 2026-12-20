@@ -2,10 +2,17 @@
 package traefik_autostart
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
+	"io"
+	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -13,13 +20,24 @@ import (
 const (
 	defaultTimeout = 300 // seconds — generous default to handle slow-starting containers
 	defaultURL     = "http://controller:5000/wake"
+
+	wakeRequestTimeout = 5 * time.Second
+	maxResponseBody    = 1 << 20 // 1 MiB
 )
+
+// pollInterval is the delay between controller polls while streaming the loading page.
+// It is a variable so tests can shorten it.
+var pollInterval = time.Second
 
 // Config is the plugin configuration.
 type Config struct {
 	// Timeout is the maximum seconds to wait for the controller to wake a container.
-	Timeout int    `json:"timeout"`
-	URL     string `json:"url"`
+	Timeout int `json:"timeout"`
+	// URL is the controller's /wake endpoint.
+	URL string `json:"url"`
+	// Token is an optional bearer token sent as Authorization when the controller
+	// has CONTROLLER_TOKEN configured.
+	Token string `json:"token,omitempty"`
 }
 
 // CreateConfig returns the default plugin configuration.
@@ -35,26 +53,37 @@ type AutoStart struct {
 	next    http.Handler
 	timeout time.Duration
 	url     string
-	name    string
+	token   string
+	client  *http.Client
 }
 
 // New creates a new AutoStart middleware instance.
-func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
+func New(_ context.Context, next http.Handler, config *Config, _ string) (http.Handler, error) {
+	if config == nil {
+		config = CreateConfig()
+	}
+
+	timeout := config.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+
+	rawURL := strings.TrimSpace(config.URL)
+	if rawURL == "" {
+		rawURL = defaultURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("autostart: invalid controller url %q", rawURL)
+	}
+
 	return &AutoStart{
 		next:    next,
-		timeout: time.Duration(config.Timeout) * time.Second,
-		url:     config.URL,
-		name:    name,
+		timeout: time.Duration(timeout) * time.Second,
+		url:     rawURL,
+		token:   strings.TrimSpace(config.Token),
+		client:  &http.Client{Timeout: wakeRequestTimeout},
 	}, nil
-}
-
-// wakeResult holds the parsed response from the controller's /wake endpoint.
-type wakeResult struct {
-	ready     bool
-	elapsed   int
-	group     []groupMember
-	container string // name of the container being woken
-	groupName string // autostart.group label value (empty for ungrouped containers)
 }
 
 // groupMember is a single container in a wake group.
@@ -63,93 +92,104 @@ type groupMember struct {
 	Status string `json:"status"`
 }
 
-// wakeRespBody is the JSON shape of a 202 response from /wake.
-type wakeRespBody struct {
+// wakeRequest is the payload sent to the controller's /wake endpoint.
+type wakeRequest struct {
+	Host string `json:"host"`
+}
+
+// wakeResponse is the JSON shape of a /wake response from the controller.
+type wakeResponse struct {
 	Elapsed   int           `json:"elapsed"`
 	Group     []groupMember `json:"group"`
 	Container string        `json:"container"`
 	GroupName string        `json:"group_name"`
 }
 
-// WakeRequest is the payload sent to the controller's /wake endpoint.
-type WakeRequest struct {
-	Host string `json:"host"`
+// wakeResult is the parsed outcome of a single /wake call.
+type wakeResult struct {
+	ready     bool
+	elapsed   int
+	group     []groupMember
+	container string
+	groupName string
+}
+
+// controllerError is a non-200/202 response from the controller.
+type controllerError struct {
+	status  int
+	message string
+}
+
+func (e *controllerError) Error() string {
+	return fmt.Sprintf("controller returned %d: %s", e.status, e.message)
 }
 
 func (a *AutoStart) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	host := req.Host
-	if idx := strings.Index(host, ":"); idx != -1 {
-		host = host[:idx]
-	}
+	host := requestHost(req)
 
-	// Fast path: container is already running — forward immediately.
-	result := a.callWake(req.Context(), host)
+	result, err := a.callWake(req.Context(), host)
 	if result.ready {
 		rw.Header().Set("X-Wake-Status", "ready")
 		a.next.ServeHTTP(rw, req)
 		return
 	}
 
-	// Slow path: stream the loading page over the open HTTP connection.
-	//
-	// The page is sent immediately so the user sees the spinner at once. The middleware
-	// then polls the controller every second and pushes <script> chunks into the live
-	// document. The CSS animation never resets because the page is never reloaded —
-	// window.location.reload() is only injected once the container is confirmed ready.
-	//
-	// If the timeout is reached (container taking too long), a final script auto-reloads
-	// the page after a short delay, which starts a fresh streaming connection.
+	// A 4xx means the controller will never be able to wake this host (e.g. the
+	// route points at a container that isn't managed). Retrying forever would
+	// leave the browser spinning, so fail fast.
+	var ctrlErr *controllerError
+	if errors.As(err, &ctrlErr) && ctrlErr.status >= 400 && ctrlErr.status < 500 {
+		log.Printf("autostart: cannot wake %q: %v", host, ctrlErr)
+		http.Error(rw, "autostart: "+ctrlErr.message, http.StatusBadGateway)
+		return
+	}
+
+	a.serveLoadingPage(rw, req, host, result)
+}
+
+func (a *AutoStart) serveLoadingPage(rw http.ResponseWriter, req *http.Request, host string, result wakeResult) {
+	// Stream the loading page over the open HTTP connection. The page is sent
+	// immediately so the user sees the spinner at once; poll() pushes <script>
+	// chunks into the live document and only reloads once the container is ready.
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	rw.Header().Set("X-Accel-Buffering", "no") // disable nginx/proxy buffering
 	rw.WriteHeader(http.StatusServiceUnavailable)
+	flusher, _ := rw.(http.Flusher)
 
-	flusher, canFlush := rw.(http.Flusher)
-
-	// Compute the heading and subtitle for the loading page.
-	//
-	// Prefer the container/group name over the raw host URL:
-	//   - Single container: h1 = container name, subtitle = "→ host"
-	//   - Group:            h1 = group name,     subtitle = "group start · → host"
-	//
-	// Fallback to host if the controller didn't return a name yet.
 	isGroup := len(result.group) > 1
-	h1 := host
+	title := host
 	switch {
 	case isGroup && result.groupName != "":
-		h1 = result.groupName
+		title = result.groupName
 	case result.container != "":
-		h1 = result.container
+		title = result.container
 	}
 
 	var pageTitle, subtitle string
 	if isGroup {
-		pageTitle = "Starting group: " + h1
+		pageTitle = "Starting group: " + title
 		subtitle = "Group start \u00b7 \u2192 " + host
 	} else {
-		pageTitle = "Starting " + h1
+		pageTitle = "Starting " + title
 		subtitle = "\u2192 " + host
 	}
 
-	page := landingPageHTML
-	page = strings.ReplaceAll(page, "{{PAGE_TITLE}}", pageTitle)
-	page = strings.ReplaceAll(page, "{{H1}}", h1)
-	page = strings.ReplaceAll(page, "{{SUBTITLE}}", subtitle)
-	page = strings.ReplaceAll(page, "{{HOST}}", host) // used by JS fallback poll
-	fmt.Fprint(rw, page)
-	if canFlush {
-		flusher.Flush()
+	// req.Host is attacker-controlled, so every interpolation into HTML is escaped.
+	page := strings.NewReplacer(
+		"{{PAGE_TITLE}}", html.EscapeString(pageTitle),
+		"{{H1}}", html.EscapeString(title),
+		"{{SUBTITLE}}", html.EscapeString(subtitle),
+	).Replace(landingPageHTML)
+	if !writeString(rw, flusher, page) {
+		return
 	}
 
-	// Use the elapsed value from the server so that a page refresh picks up exactly
-	// where the startup left off rather than resetting the phase text to "0s".
-	serverElapsed := result.elapsed
-	localStart := time.Now()
+	baseElapsed := result.elapsed
+	startedAt := time.Now()
+	deadline := startedAt.Add(a.timeout)
 
-	// No server-side deadline — the stream stays open until the container is ready or
-	// the browser navigates away. The landing page includes a JS fallback that silently
-	// polls if the HTTP stream ever closes early (e.g. a proxy timeout).
-	tick := time.NewTicker(1 * time.Second)
-	defer tick.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
 
 	for {
 		select {
@@ -157,92 +197,132 @@ func (a *AutoStart) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			// Browser navigated away — stop streaming.
 			return
 
-		case <-tick.C:
-			elapsed := serverElapsed + int(time.Since(localStart).Seconds())
-
-			result = a.callWake(req.Context(), host)
-			if result.ready {
-				// Push a final "all ready" group update so every member shows green
-				// before the page navigates. The 500 ms pause lets the user see the
-				// complete state; for non-group containers it just delays the reload
-				// by a negligible amount.
-				if len(result.group) > 1 {
-					push(rw, flusher, canFlush, fmt.Sprintf(
-						`u('Ready\u2026',%d,%s)`, elapsed, groupToJS(result.group),
-					))
-				}
-				push(rw, flusher, canFlush, "setTimeout(function(){window.location.reload()},500)")
+		case <-ticker.C:
+			if time.Now().After(deadline) {
+				log.Printf("autostart: timed out waiting for %q after %s", host, a.timeout)
+				push(rw, flusher, "setTimeout(function(){window.location.reload()},3000)")
 				return
 			}
 
-			// Phase-based status message derived from total elapsed time.
-			var msg string
-			switch {
-			case elapsed < 5:
-				msg = `Starting container\u2026`
-			case elapsed < 20:
-				msg = `Waiting for health check\u2026`
-			case elapsed < 40:
-				msg = `Registering with Traefik\u2026`
-			case elapsed < 90:
-				msg = `Almost ready\u2026`
-			default:
-				msg = fmt.Sprintf(`Still starting\u2026 (%ds)`, elapsed)
+			next, err := a.callWake(req.Context(), host)
+			if err == nil {
+				result = next
 			}
-			push(rw, flusher, canFlush, fmt.Sprintf("u('%s',%d,%s)", msg, elapsed, groupToJS(result.group)))
+
+			elapsed := baseElapsed + int(time.Since(startedAt).Seconds())
+			if result.elapsed > elapsed {
+				elapsed = result.elapsed
+			}
+
+			if result.ready {
+				// Push the final group state so the page flashes all-green before reload.
+				if len(result.group) > 1 {
+					push(rw, flusher, fmt.Sprintf("u('Ready\\u2026',%d,%s)", elapsed, groupToJS(result.group)))
+				}
+				push(rw, flusher, "setTimeout(function(){window.location.reload()},500)")
+				return
+			}
+
+			if !push(rw, flusher, fmt.Sprintf("u('%s',%d,%s)", statusMessage(elapsed), elapsed, groupToJS(result.group))) {
+				return
+			}
 		}
 	}
 }
 
-// callWake POSTs to the controller wake endpoint. On 200 it returns ready=true.
-// On 202 it parses the body for elapsed seconds and group member statuses so the
-// loading page can show accurate phase text and per-container progress.
-func (a *AutoStart) callWake(ctx context.Context, host string) wakeResult {
-	body, err := json.Marshal(WakeRequest{Host: host})
+// callWake POSTs to the controller wake endpoint. A 200 means the container is
+// ready; a 202 carries elapsed seconds and group statuses for the loading page.
+func (a *AutoStart) callWake(ctx context.Context, host string) (wakeResult, error) {
+	body, err := json.Marshal(wakeRequest{Host: host})
 	if err != nil {
-		return wakeResult{}
+		return wakeResult{}, err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, wakeRequestTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, a.url, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, a.url, bytes.NewReader(body))
 	if err != nil {
-		return wakeResult{}
+		return wakeResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if a.token != "" {
+		req.Header.Set("Authorization", "Bearer "+a.token)
+	}
 
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := a.client.Do(req)
 	if err != nil {
-		return wakeResult{}
+		return wakeResult{}, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusOK {
-		// Parse the body even on 200 — the controller includes the final group state
-		// so the loading page can flash the all-green list before redirecting.
-		var rb wakeRespBody
-		json.NewDecoder(resp.Body).Decode(&rb) //nolint
-		return wakeResult{ready: true, group: rb.Group}
-	}
+	reader := io.LimitReader(resp.Body, maxResponseBody)
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusAccepted:
+		var payload wakeResponse
+		// Best-effort decode: a 200 with an empty or malformed body still means ready.
+		_ = json.NewDecoder(reader).Decode(&payload)
+		return wakeResult{
+			ready:     resp.StatusCode == http.StatusOK,
+			elapsed:   payload.Elapsed,
+			group:     payload.Group,
+			container: payload.Container,
+			groupName: payload.GroupName,
+		}, nil
 
-	// Parse 202 body — best-effort; ignore errors.
-	var rb wakeRespBody
-	json.NewDecoder(resp.Body).Decode(&rb) //nolint
-	return wakeResult{
-		elapsed:   rb.Elapsed,
-		group:     rb.Group,
-		container: rb.Container,
-		groupName: rb.GroupName,
+	default:
+		msg, _ := io.ReadAll(reader)
+		return wakeResult{}, &controllerError{
+			status:  resp.StatusCode,
+			message: strings.TrimSpace(string(msg)),
+		}
 	}
 }
 
-// push injects a JavaScript expression into the open streaming HTML response.
-func push(rw http.ResponseWriter, flusher http.Flusher, canFlush bool, js string) {
-	fmt.Fprintf(rw, "<script>%s</script>", js)
-	if canFlush {
+// requestHost returns the hostname part of the request Host header, stripping
+// the port and IPv6 brackets when present.
+func requestHost(req *http.Request) string {
+	host := strings.TrimSpace(req.Host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
+// statusMessage derives the loading page status text from total elapsed seconds.
+func statusMessage(elapsed int) string {
+	switch {
+	case elapsed < 5:
+		return `Starting container\u2026`
+	case elapsed < 20:
+		return `Waiting for health check\u2026`
+	case elapsed < 40:
+		return `Registering with Traefik\u2026`
+	case elapsed < 90:
+		return `Almost ready\u2026`
+	default:
+		return fmt.Sprintf(`Still starting\u2026 (%ds)`, elapsed)
+	}
+}
+
+// writeString writes s to the response and flushes it when supported.
+func writeString(rw http.ResponseWriter, flusher http.Flusher, s string) bool {
+	if _, err := io.WriteString(rw, s); err != nil {
+		return false
+	}
+	if flusher != nil {
 		flusher.Flush()
 	}
+	return true
+}
+
+// push injects a JavaScript expression into the open streaming HTML response.
+func push(rw http.ResponseWriter, flusher http.Flusher, js string) bool {
+	return writeString(rw, flusher, "<script>"+js+"</script>")
 }
 
 // groupToJS converts a group slice to a JSON array literal safe for inline JS.
@@ -331,18 +411,27 @@ const landingPageHTML = `<!DOCTYPE html>
       document.getElementById('msg').textContent = msg;
       document.getElementById('sec').textContent = secs + 's elapsed';
       var g = document.getElementById('grp');
-      if (group && group.length > 1) {
-        g.style.display = 'block';
-        g.innerHTML = group.map(function(c) {
-          var ready = c.status === 'ready' || c.status === 'running';
-          return '<div class="gi"><span class="gn">' + c.name + '</span>' +
-            '<span class="' + (ready ? 'gr' : 'gw') + '">' +
-            (ready ? '&#10003; ready' : '&#9679; ' + c.status) +
-            '</span></div>';
-        }).join('');
-      } else {
+      if (!group || group.length < 2) {
         g.style.display = 'none';
+        g.textContent = '';
+        return;
       }
+      g.style.display = 'block';
+      g.textContent = '';
+      group.forEach(function(c) {
+        var ready = c.status === 'ready' || c.status === 'running';
+        var row = document.createElement('div');
+        row.className = 'gi';
+        var name = document.createElement('span');
+        name.className = 'gn';
+        name.textContent = c.name;
+        var state = document.createElement('span');
+        state.className = ready ? 'gr' : 'gw';
+        state.textContent = ready ? '\u2713 ready' : '\u25CF ' + c.status;
+        row.appendChild(name);
+        row.appendChild(state);
+        g.appendChild(row);
+      });
     }
     // Fallback: if the HTTP stream closes early (e.g. a proxy resets the connection),
     // this quietly polls in the background. While the stream is alive each fetch returns
