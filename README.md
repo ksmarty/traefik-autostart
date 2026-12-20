@@ -199,6 +199,24 @@ labels:
 
 The controller exposes a web dashboard at `http://controller:5000/` showing live container status, current startup stage messages, last request times, and manual start/stop controls. State updates are pushed over SSE at `/events`; recent events are available at `/events/history`. If `CONTROLLER_TOKEN` is set, the dashboard prompts for it when you trigger a manual action.
 
+## Versions and image metadata
+
+Published controller images carry the standard OpenContainers labels:
+`org.opencontainers.image.version`, `org.opencontainers.image.revision`, `org.opencontainers.image.created`, and `org.opencontainers.image.source`. Images built from `main` are also tagged with the version from `VERSION` in addition to `latest`, `main`, and the commit SHA.
+
+Check the running controller version:
+```bash
+curl -s http://localhost:5000/version
+docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' ghcr.io/ksmarty/traefik-autostart:latest
+```
+
+Check which plugin version Traefik has loaded:
+```bash
+curl -sI http://myapp.example.com/ | grep -i x-traefik-autostart-version
+```
+
+The local `docker-compose.yml` bind-mounts the plugin source into Traefik. Traefik loads that source when it starts, so after pulling or editing the plugin code, recreate Traefik (`docker compose up -d --force-recreate traefik`) — restarting only the controller leaves the old plugin loaded in Traefik.
+
 ## Development
 
 ```bash
@@ -225,6 +243,10 @@ cd controller && ../.venv/bin/pytest -q
 - Ensure the container has an explicit `traefik.http.routers.*.rule=Host(...)` label
 - Check that `TRAEFIK_API_URL` points to the Traefik API port (default `8080`)
 - Verify `traefik.docker.allownonrunning=true` is set so the route exists while stopped
+
+**Loading page still looks like the old version / no progress messages**
+- The middleware runs inside Traefik. Recreate Traefik after updating the plugin source or image, not just the controller.
+- Check the `X-Traefik-Autostart-Version` response header on a routed request to confirm which plugin build is loaded.
 
 **Controller returns 401**
 - `CONTROLLER_TOKEN` is set; configure the same `token` in the middleware and restart Traefik

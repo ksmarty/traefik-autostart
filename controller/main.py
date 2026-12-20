@@ -43,6 +43,25 @@ EVENT_HISTORY_SIZE = 100
 DOCKER_STOP_TIMEOUT = 10  # seconds before Docker sends SIGKILL
 
 
+# ─── Build metadata ──────────────────────────────────────────────────────────
+
+
+def _build_metadata() -> tuple[str, str, str, str]:
+    version = os.getenv("AUTOSTART_VERSION", "").strip()
+    if not version:
+        try:
+            version = Path(__file__).with_name("VERSION").read_text().strip()
+        except OSError:
+            version = "dev"
+    revision = os.getenv("AUTOSTART_REVISION", "").strip() or "unknown"
+    created = os.getenv("AUTOSTART_CREATED", "").strip()
+    source = os.getenv("AUTOSTART_SOURCE", "").strip() or "https://github.com/ksmarty/traefik-autostart"
+    return version, revision, created, source
+
+
+APP_VERSION, APP_REVISION, APP_CREATED, APP_SOURCE = _build_metadata()
+
+
 # ─── Settings ────────────────────────────────────────────────────────────────
 
 
@@ -1205,6 +1224,15 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok"}
+
+    @app.get("/version")
+    async def version():
+        return {
+            "version": APP_VERSION,
+            "revision": APP_REVISION,
+            "created": APP_CREATED,
+            "source": APP_SOURCE,
+        }
 
     @app.get("/", response_class=HTMLResponse)
     async def index():

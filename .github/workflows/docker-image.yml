@@ -28,17 +28,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Read version and build metadata
+        id: metadata
+        run: |
+          echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Determine tags
         id: tags
         env:
           BRANCH: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           TAGS="ghcr.io/$REPO:$SHA"
 
           if [[ "$BRANCH" == "main" ]]; then
-            TAGS="$TAGS,ghcr.io/$REPO:latest,ghcr.io/$REPO:main"
+            TAGS="$TAGS,ghcr.io/$REPO:latest,ghcr.io/$REPO:main,ghcr.io/$REPO:$VERSION"
           else
             SAFE_BRANCH=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
             TAGS="$TAGS,ghcr.io/$REPO:$SAFE_BRANCH"
@@ -54,5 +61,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.metadata.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.metadata.outputs.created }}
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

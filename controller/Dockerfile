@@ -1,7 +1,23 @@
 FROM python:3.12-alpine
 
+ARG VERSION=
+ARG REVISION=unknown
+ARG CREATED=
+ARG SOURCE=https://github.com/ksmarty/traefik-autostart
+
+LABEL org.opencontainers.image.title="traefik-autostart-controller" \
+      org.opencontainers.image.description="Wake-on-request controller for Traefik Autostart" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}" \
+      org.opencontainers.image.source="${SOURCE}"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    AUTOSTART_VERSION="${VERSION}" \
+    AUTOSTART_REVISION="${REVISION}" \
+    AUTOSTART_CREATED="${CREATED}" \
+    AUTOSTART_SOURCE="${SOURCE}"
 
 WORKDIR /app
 

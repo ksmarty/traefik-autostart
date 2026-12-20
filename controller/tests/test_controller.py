@@ -856,6 +856,24 @@ def test_api_events_history_and_dashboard():
         assert r.json() == {"status": "ok"}
 
 
+def test_api_version_metadata(monkeypatch):
+    monkeypatch.setattr(main, "APP_VERSION", "9.8.7")
+    monkeypatch.setattr(main, "APP_REVISION", "abcdef123456")
+    monkeypatch.setattr(main, "APP_CREATED", "2026-12-20T00:00:00Z")
+    monkeypatch.setattr(main, "APP_SOURCE", "https://example.test/repo")
+
+    app, _ = _client([])
+    with TestClient(app) as client:
+        r = client.get("/version")
+        assert r.status_code == 200
+        assert r.json() == {
+            "version": "9.8.7",
+            "revision": "abcdef123456",
+            "created": "2026-12-20T00:00:00Z",
+            "source": "https://example.test/repo",
+        }
+
+
 def test_stop_on_startup_is_opt_in():
     container = make_container("app", "running")
 

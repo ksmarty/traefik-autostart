@@ -192,6 +192,9 @@ func TestServeHTTPReadyCallsNext(t *testing.T) {
 	if rec.Header().Get("X-Wake-Status") != "ready" {
 		t.Fatalf("X-Wake-Status = %q", rec.Header().Get("X-Wake-Status"))
 	}
+	if rec.Header().Get("X-Traefik-Autostart-Version") != pluginVersion {
+		t.Fatalf("X-Traefik-Autostart-Version = %q, want %q", rec.Header().Get("X-Traefik-Autostart-Version"), pluginVersion)
+	}
 	if rec.Body.String() != "upstream" {
 		t.Fatalf("body = %q", rec.Body.String())
 	}

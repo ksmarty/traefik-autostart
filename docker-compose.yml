@@ -39,6 +39,7 @@ services:
       - "5000:5000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - ./VERSION:/app/VERSION:ro
     environment:
       - TRAEFIK_API_URL=http://traefik:8080
       # - CONTROLLER_TOKEN=change-me   # optional; also set `token` in the middleware config

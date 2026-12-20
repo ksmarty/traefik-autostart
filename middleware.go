@@ -17,6 +17,11 @@ import (
 	"time"
 )
 
+// pluginVersion is the released plugin version. It is stamped by the release
+// workflow and returned in the X-Traefik-Autostart-Version response header so
+// the loaded plugin can be verified independently of the controller image.
+const pluginVersion = "0.6.0"
+
 const (
 	defaultTimeout = 300 // seconds — generous default to handle slow-starting containers
 	defaultURL     = "http://controller:5000/wake"
@@ -144,6 +149,7 @@ func (e *controllerError) Error() string {
 }
 
 func (a *AutoStart) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	rw.Header().Set("X-Traefik-Autostart-Version", pluginVersion)
 	host := requestHost(req)
 
 	ctx, cancel := context.WithCancel(req.Context())

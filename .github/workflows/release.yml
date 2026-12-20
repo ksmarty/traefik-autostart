@@ -29,6 +29,32 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Stamp plugin version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          path = Path("middleware.go")
+          text = path.read_text()
+          prefix = 'const pluginVersion = "'
+          start = text.index(prefix) + len(prefix)
+          end = text.index('"', start)
+          updated = text[:start] + version + text[end:]
+          if updated != text:
+              path.write_text(updated)
+          PY
+          if ! git diff --quiet -- middleware.go; then
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add middleware.go
+            git commit -m "Stamp plugin version v$VERSION"
+            git push
+          fi
+
       - name: Create git tag
         env:
           VERSION: ${{ steps.version.outputs.version }}
